@@ -5,12 +5,12 @@ site (stories, demandes de message, amis, vocaux…), mais
 **reliée au vrai backend** pour tester les messages entre le
 site test sur iPhone et l'appli Android réelle :
 
-- même namespace MantleDB que Pixel Messages Android/iPhone ;
+- même serveur Cloudflare que Pixel Messages Android/iPhone, ancien serveur MantleDB en secours en lecture pendant la transition ;
 - un profil créé ici peut écrire à un vrai pseudo, et recevoir
   ses réponses ;
 - stockage local préfixé `pmtest_` : identité/historique test
   séparés du vrai site sur le même domaine GitHub Pages ;
-- cache service worker `pixel-messages-test-v2`, qui ne supprime
+- cache service worker `pixel-messages-test-v3`, qui ne supprime
   que ses propres caches ;
 - bandeau rouge permanent avec compte à rebours du profil test.
 

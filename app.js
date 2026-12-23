@@ -355,7 +355,7 @@
         if (window.confirm('Supprimer la discussion avec '
             + displayId(pseudo) + ' ? Elle disparaîtra de la liste '
             + 'et son historique local sera supprimé sur cet appareil. '
-            + 'Un nouveau message la fera réapparaître.')) {
+            + 'Un nouveau message la fera réapparaître. Les envois en attente de cette discussion seront annulés.')) {
           client.deleteConversation(pseudo);
           renderList();
           toast('Discussion supprimée.');
@@ -1642,7 +1642,7 @@
   }
 
   function retryPendingThrottled() {
-    if (Date.now() - lastRetryPendingAt < 10000) return;
+    if (Date.now() - lastRetryPendingAt < 5000) return;
     retryPending();
   }
 

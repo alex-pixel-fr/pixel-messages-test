@@ -11,11 +11,13 @@
 // test. Les messages déjà livrés chez de vrais destinataires
 // ne sont pas touchés.
 const BASE = process.env.PIXEL_MESSAGES_BASE
+  || 'https://prototype-alex.contact-alexlebg.workers.dev/v2/pixel-messages-93bf60873222edb8175d2c52f1dd19c5/';
+const LEGACY_BASE = process.env.PIXEL_MESSAGES_LEGACY_BASE
   || 'https://mantledb.sh/v2/pixel-messages-93bf60873222edb8175d2c52f1dd19c5/';
 
-export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.now()) {
-  async function req(method, key, body) {
-    const resp = await fetchFn(base + key, {
+export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.now(), legacyBase = (base === BASE ? LEGACY_BASE : null)) {
+  async function raw(baseUrl, method, key, body) {
+    const resp = await fetchFn(baseUrl + key, {
       method,
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
       body: body == null ? undefined : JSON.stringify(body),
@@ -26,6 +28,29 @@ export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.no
     }
     const text = await resp.text();
     return method === 'GET' && text ? JSON.parse(text) : null;
+  }
+  async function req(method, key, body) {
+    if (method === 'GET') {
+      let primary = null, err = null;
+      try { primary = await raw(base, method, key, body); } catch (e) { err = e; }
+      if (primary || !legacyBase) {
+        if (err && !primary) throw err;
+        return primary;
+      }
+      const legacy = await raw(legacyBase, method, key, body).catch(() => null);
+      if (legacy) { try { await raw(base, 'POST', key, legacy); } catch {} }
+      return legacy;
+    }
+    if (method === 'DELETE') {
+      let err = null;
+      try { await raw(base, method, key, body); } catch (e) { err = e; }
+      if (legacyBase) { try { await raw(legacyBase, method, key, body); } catch {} }
+      if (err) throw err;
+      return null;
+    }
+    const out = await raw(base, method, key, body);
+    if (legacyBase) { try { await raw(legacyBase, method, key, body); } catch {} }
+    return out;
   }
   const get = key => req('GET', key);
   const put = (key, value) => req('POST', key, value);
