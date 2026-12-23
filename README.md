@@ -10,7 +10,7 @@ site test sur iPhone et l'appli Android réelle :
   ses réponses ;
 - stockage local préfixé `pmtest_` : identité/historique test
   séparés du vrai site sur le même domaine GitHub Pages ;
-- cache service worker `pixel-messages-test-v3`, qui ne supprime
+- cache service worker `pixel-messages-test-v5`, qui ne supprime
   que ses propres caches ;
 - bandeau rouge permanent avec compte à rebours du profil test.
 

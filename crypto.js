@@ -83,9 +83,18 @@
   var MEDIA_CHUNK_CHARS = 40000;
   var MEDIA_MAX_CHUNKS = 8;
   var MEDIA_MAX_BYTES = 240 * 1024;
-  // feat:6 = stories 24 h + demandes de messages des inconnus.
-  // SEEN1 inchangé : envoyé dès que le contact a feat >= 2.
-  var FEAT = 6;
+  // feat:6 = stories 24 h + demandes de messages des
+  // inconnus. feat:7 = appels WebRTC CALL1, feat:9 =
+  // appels audio natifs-relais CALL2 (acalls), synchronisés
+  // depuis le site principal (copie test : préfixe pmtest_
+  // et expiration 1 h conservés). SEEN1 inchangé : envoyé
+  // dès que le contact a feat >= 2.
+  var FEAT = 9;
+  var STORY_FEAT = 6;
+  var CALL_FEAT = 7;
+  var ACALL_FEAT = 9;
+  var CALL_OFFER_TTL_MS = 60000;
+  var CALL_SDP_MAX = 30000;
   // Stories (protocole commun Android/PWA, exact) : fichier
   // 720*1024 octets max, base64 découpé en segments de
   // 40 000 caractères, 24 morceaux max (donc ~720 000 octets
@@ -504,6 +513,407 @@
     if (p.length < 3 || !p[1] || !(date > 0)) return { invalid: true };
     return { id: p[1], date: date };
   }
+  // ---------- Appels audio/video WebRTC (feat:7) ----------
+  // Video = capacite separee devices[].video + media:"video"
+  // dans CALL1 (absent = audio, compat anciennes versions),
+  // pas un nouveau feat (feat:8 = groupes cote Android).
+  // Capacités de CET appareil, publiées dans devices[] :
+  // calls=true si RTCPeerConnection + getUserMedia sont là
+  // (ils n'existent qu'en contexte sécurisé : https, ou le
+  // schéma custom localhost de l'appli iOS native ; un http
+  // non sécurisé explicite force calls=false), platform
+  // "ios" si iOS sinon "web", sdk=0, os = résumé court du
+  // userAgent/platform. env injectable pour les tests.
+  function detectCallCaps(env) {
+    env = env || {};
+    var nav = env.navigator
+      || (typeof global !== 'undefined' ? global.navigator : null)
+      || {};
+    var ua = String(nav.userAgent || '');
+    var isIos = /iPhone|iPad|iPod/.test(ua)
+      || (nav.platform === 'MacIntel' && nav.maxTouchPoints > 1);
+    var rtc = ('RTCPeerConnection' in env) ? env.RTCPeerConnection
+      : (typeof global !== 'undefined'
+        ? global.RTCPeerConnection : undefined);
+    var secure = ('isSecureContext' in env) ? env.isSecureContext
+      : (typeof global !== 'undefined'
+        ? global.isSecureContext : undefined);
+    var protocol = env.locationProtocol
+      || (typeof global !== 'undefined' && global.location
+        ? global.location.protocol : '');
+    var mic = !!(nav.mediaDevices
+      && typeof nav.mediaDevices.getUserMedia === 'function');
+    var insecureHttp = secure === false && protocol === 'http:';
+    var calls = !!rtc && mic && !insecureHttp;
+    // Relais CALL2 (feat:9) : pas besoin de WebRTC, il faut
+    // micro + AudioContext (capture/lecture mu-law) +
+    // WebCrypto AES-CTR. Web/iPhone/PC le publient donc
+    // acalls=true même si RTCPeerConnection est absent.
+    var audioCtx = ('AudioContext' in env) ? env.AudioContext
+      : (typeof global !== 'undefined'
+        ? (global.AudioContext || global.webkitAudioContext)
+        : undefined);
+    var subtle = ('subtle' in env) ? env.subtle
+      : (typeof global !== 'undefined' && global.crypto
+        ? global.crypto.subtle : undefined);
+    var acalls = mic && !!audioCtx && !!subtle && !insecureHttp;
+    var os = '';
+    var m;
+    if (isIos) {
+      m = ua.match(/OS (\d+)[_.](\d+)/);
+      os = 'iOS' + (m ? ' ' + m[1] + '.' + m[2] : '');
+    } else if ((m = ua.match(/Android (\d+(?:\.\d+)?)/))) {
+      os = 'Android ' + m[1];
+    } else if ((m = ua.match(/Mac OS X (\d+)[_.](\d+)/))) {
+      os = 'macOS ' + m[1] + '.' + m[2];
+    } else if (/Windows/.test(ua)) {
+      os = 'Windows';
+    } else if (/Linux/.test(ua)) {
+      os = 'Linux';
+    }
+    var browser = /Edg\//.test(ua) ? 'Edge'
+      : /CriOS|Chrome\//.test(ua) ? 'Chrome'
+      : /FxiOS|Firefox\//.test(ua) ? 'Firefox'
+      : /Safari\//.test(ua) ? 'Safari' : '';
+    os = (os + (browser ? ' ' + browser : '')).trim()
+      || String(nav.platform || 'web');
+    return {
+      calls: calls,
+      // Camera presente impossible a savoir sans permission :
+      // video suit calls, un refus/absence de camera a
+      // l'appel retombe en audio signale (answer media audio).
+      video: calls,
+      acalls: acalls,
+      platform: isIos ? 'ios' : 'web',
+      sdk: 0,
+      os: os.replace(/[\u0000-\u001f\u007f]/g, ' ').substring(0, 60)
+    };
+  }
+  // Capacités relues d'un appareil d'annuaire (champs bornés,
+  // un ancien appareil sans ces champs donne calls=false).
+  function cleanCallCaps(d) {
+    d = d || {};
+    var platform = String(d.platform || '').toLowerCase();
+    if (!/^[a-z0-9_-]{1,16}$/.test(platform)) platform = '';
+    var sdk = parseInt(d.sdk, 10);
+    return {
+      calls: d.calls === true,
+      video: d.video === true,
+      acalls: d.acalls === true,
+      platform: platform,
+      sdk: (sdk > 0 && sdk < 10000) ? sdk : 0,
+      os: (typeof d.os === 'string')
+        ? d.os.replace(/[\u0000-\u001f\u007f]/g, ' ')
+          .trim().substring(0, 60)
+        : ''
+    };
+  }
+  // Un contact peut-il recevoir un appel ? canCall si au moins
+  // un appareil feat>=7 publie calls=true. androidTooOld =
+  // premier appareil Android < 6 (sdk < 23, ou os "Android
+  // 4.4"…) : il ne pourra jamais appeler, même à jour.
+  function callSupportForDevices(devices) {
+    var list = (devices || []).map(function (d) {
+      var caps = cleanCallCaps(d);
+      return {
+        id: d && d.id ? String(d.id) : '',
+        feat: parseInt(d && d.feat, 10) || 0,
+        calls: caps.calls, video: caps.video,
+        acalls: caps.acalls,
+        platform: caps.platform,
+        sdk: caps.sdk, os: caps.os,
+        name: (d && d.name) || ''
+      };
+    });
+    var callDevices = list.filter(function (d) {
+      return d.feat >= CALL_FEAT && d.calls;
+    });
+    var videoCallDevices = list.filter(function (d) {
+      return d.feat >= CALL_FEAT && d.calls && d.video;
+    });
+    // Appareils joignables en audio relais CALL2 (feat>=9 +
+    // acalls), y compris Android 4.4.4/5 natif sans WebRTC.
+    var relayCallDevices = list.filter(function (d) {
+      return d.feat >= ACALL_FEAT && d.acalls;
+    });
+    var androidTooOld = null;
+    list.forEach(function (d) {
+      if (androidTooOld || d.platform !== 'android') return;
+      var m = /android\s+(\d+(?:\.\d+)?)/i.exec(d.os || '');
+      var version = m ? parseFloat(m[1]) : 0;
+      if ((d.sdk > 0 && d.sdk < 23)
+          || (version > 0 && version < 6)) {
+        androidTooOld = d;
+      }
+    });
+    return {
+      canCall: callDevices.length > 0,
+      canVideoCall: videoCallDevices.length > 0,
+      canRelayCall: relayCallDevices.length > 0,
+      canAudioCall: callDevices.length > 0
+        || relayCallDevices.length > 0,
+      callDevices: callDevices,
+      videoCallDevices: videoCallDevices,
+      relayCallDevices: relayCallDevices,
+      devices: list,
+      androidTooOld: androidTooOld,
+      hasAndroid: list.some(function (d) {
+        return d.platform === 'android';
+      }),
+      hasIosOrWeb: list.some(function (d) {
+        return d.platform === 'ios' || d.platform === 'web';
+      }),
+      maxFeat: list.reduce(function (a, d) {
+        return Math.max(a, d.feat);
+      }, 0)
+    };
+  }
+  var CALL_KINDS = ['offer', 'answer', 'decline', 'end', 'busy'];
+  // Signalisation d'appel : null si ce n'est pas un CALL1,
+  // {invalid:true} si la forme est mauvaise (jamais affiché
+  // dans les deux cas, comme tout texte commençant par \u0001).
+  function parseCallSignal(text) {
+    if (typeof text !== 'string'
+        || text.indexOf('\u0001CALL1|') !== 0) {
+      return null;
+    }
+    var obj;
+    try { obj = JSON.parse(text.substring(7)); }
+    catch (e) { return { invalid: true }; }
+    if (!obj || obj.v !== 1
+        || typeof obj.id !== 'string' || !obj.id
+        || obj.id.length > 128
+        || /[\u0000-\u001f\u007f]/.test(obj.id)
+        || CALL_KINDS.indexOf(obj.kind) < 0
+        || !(typeof obj.ts === 'number' && isFinite(obj.ts)
+          && obj.ts > 0)) {
+      return { invalid: true };
+    }
+    if (obj.media != null && obj.media !== 'audio'
+        && obj.media !== 'video') {
+      return { invalid: true };
+    }
+    var out = { v: 1, id: obj.id, kind: obj.kind, ts: obj.ts,
+      media: obj.media === 'video' ? 'video' : 'audio' };
+    if (obj.kind === 'offer' || obj.kind === 'answer') {
+      if (typeof obj.sdp !== 'string' || !obj.sdp
+          || obj.sdp.length > CALL_SDP_MAX) {
+        return { invalid: true };
+      }
+      out.sdp = obj.sdp;
+    }
+    if (obj.fromDev != null) {
+      if (typeof obj.fromDev !== 'string'
+          || obj.fromDev.length > 128) {
+        return { invalid: true };
+      }
+      if (obj.fromDev) out.fromDev = obj.fromDev;
+    }
+    return out;
+  }
+  function buildCallSignal(signal) {
+    signal = signal || {};
+    var obj = { v: 1, id: signal.id, kind: signal.kind };
+    if (signal.sdp) obj.sdp = signal.sdp;
+    obj.ts = signal.ts || Date.now();
+    if (signal.fromDev) obj.fromDev = signal.fromDev;
+    if (signal.media === 'video') obj.media = 'video';
+    var text = '\u0001CALL1|' + JSON.stringify(obj);
+    var parsed = parseCallSignal(text);
+    if (!parsed || parsed.invalid) {
+      throw WifiError('Signal d\'appel invalide.');
+    }
+    return text;
+  }
+
+  // ---------- Appels audio natifs-relais CALL2 (feat:9) ----------
+  // Même règles que CALL1 (ami/contact accepté seulement,
+  // bloqué/inconnu = silence, offre 60 s), transport média
+  // différent : chunks mu-law chiffrés AES-256-CTR déposés
+  // sur call/<relay>/a|b (voir en-tête du fichier).
+  function parseCall2Signal(text) {
+    if (typeof text !== 'string'
+        || text.indexOf('\u0001CALL2|') !== 0) {
+      return null;
+    }
+    var obj;
+    try { obj = JSON.parse(text.substring(7)); }
+    catch (e) { return { invalid: true }; }
+    if (!obj || obj.v !== 2
+        || typeof obj.id !== 'string' || !obj.id
+        || obj.id.length > 128
+        || /[\u0000-\u001f\u007f]/.test(obj.id)
+        || CALL_KINDS.indexOf(obj.kind) < 0
+        || !(typeof obj.ts === 'number' && isFinite(obj.ts)
+          && obj.ts > 0)
+        || (obj.media != null && obj.media !== 'audio')) {
+      return { invalid: true };
+    }
+    var out = { v: 2, transport: 'relay', id: obj.id,
+      kind: obj.kind, ts: obj.ts, media: 'audio' };
+    if (obj.kind === 'offer') {
+      // key (32 octets base64) + relay (32 hex) : offer seule.
+      if (typeof obj.key !== 'string'
+          || typeof obj.relay !== 'string'
+          || !/^[0-9a-fA-F]{32}$/.test(obj.relay)) {
+        return { invalid: true };
+      }
+      var keyBytes;
+      try { keyBytes = unb64(obj.key); }
+      catch (e2) { return { invalid: true }; }
+      if (keyBytes.length !== 32) return { invalid: true };
+      out.key = obj.key;
+      out.relay = obj.relay.toLowerCase();
+    } else if (obj.key != null || obj.relay != null) {
+      return { invalid: true }; // jamais hors offer
+    }
+    if (obj.fromDev != null) {
+      if (typeof obj.fromDev !== 'string'
+          || obj.fromDev.length > 128) {
+        return { invalid: true };
+      }
+      if (obj.fromDev) out.fromDev = obj.fromDev;
+    }
+    return out;
+  }
+  function buildCall2Signal(signal) {
+    signal = signal || {};
+    var obj = { v: 2, id: signal.id, kind: signal.kind,
+      ts: signal.ts || Date.now(), media: 'audio' };
+    if (signal.fromDev) obj.fromDev = signal.fromDev;
+    if (signal.kind === 'offer') {
+      obj.key = signal.key;
+      obj.relay = signal.relay;
+    }
+    var text = '\u0001CALL2|' + JSON.stringify(obj);
+    var parsed = parseCall2Signal(text);
+    if (!parsed || parsed.invalid) {
+      throw WifiError('Signal d\'appel relais invalide.');
+    }
+    return text;
+  }
+  // Secrets d'un appel relais sortant : clé AES-256 (base64,
+  // envoyée seulement dans l'offer E2E) + id de relais
+  // (32 hex, chemin call/<relay>/a|b).
+  function newRelaySecrets() {
+    var relayBytes = randomBytes(16);
+    var relay = '';
+    for (var i = 0; i < relayBytes.length; i++) {
+      relay += ('0' + relayBytes[i].toString(16)).slice(-2);
+    }
+    return { key: b64(randomBytes(32)), relay: relay };
+  }
+  // Mu-law G.711 (algorithme classique, biais 0x84) :
+  // encode PCM 16 bits -> octet, decode octet -> PCM 16
+  // bits. Silence = 0xFF. Fonctions pures, testées contre
+  // les vecteurs G.711 (tests/test-relay-calls.js).
+  function muLawEncodeSample(pcm) {
+    var sign = 0;
+    if (pcm < 0) { sign = 0x80; pcm = -pcm; }
+    if (pcm > 32635) pcm = 32635;
+    pcm += 0x84;
+    var v = pcm >> 7, exponent = 0;
+    while (v > 1) { v >>= 1; exponent++; }
+    if (exponent > 7) exponent = 7;
+    var mantissa = (pcm >> (exponent + 3)) & 0x0f;
+    return (~(sign | (exponent << 4) | mantissa)) & 0xff;
+  }
+  function muLawDecodeSample(code) {
+    var u = (~code) & 0xff;
+    var sign = u & 0x80;
+    var exponent = (u >> 4) & 0x07;
+    var mantissa = u & 0x0f;
+    var t = ((mantissa << 3) + 0x84) << exponent;
+    return sign ? (0x84 - t) : (t - 0x84);
+  }
+  // Float [-1,1] -> mu-law (800 échantillons = chunk 100 ms
+  // à 8 kHz) et inverse (échelle /32768).
+  function muLawEncode(samples) {
+    var out = new Uint8Array(samples.length);
+    for (var i = 0; i < samples.length; i++) {
+      var v = samples[i];
+      if (!(v >= -1)) v = -1;
+      if (v > 1) v = 1;
+      out[i] = muLawEncodeSample(Math.round(v * 32767));
+    }
+    return out;
+  }
+  function muLawDecode(bytes) {
+    var out = new Float32Array(bytes.length);
+    for (var i = 0; i < bytes.length; i++) {
+      out[i] = muLawDecodeSample(bytes[i]) / 32768;
+    }
+    return out;
+  }
+  // IV AES-CTR d'un chunk : seq uint64 BE (8 octets) + 7
+  // octets zéro + dernier octet 0 (côté a, appelant) ou 1
+  // (côté b, appelé). Compteur 128 bits : les chunks de
+  // 800 octets (50 blocs) ne se recouvrent jamais, seq
+  // incrémente les 64 bits de poids fort.
+  function relayIv(seq, side) {
+    if (!(typeof seq === 'number' && isFinite(seq)
+        && Math.floor(seq) === seq && seq >= 0)
+        || (side !== 'a' && side !== 'b')) {
+      throw WifiError('Chunk relais invalide.');
+    }
+    var iv = new Uint8Array(16);
+    var n = seq;
+    for (var i = 7; i >= 0; i--) {
+      iv[i] = n % 256;
+      n = Math.floor(n / 256);
+    }
+    iv[15] = side === 'b' ? 1 : 0;
+    return iv;
+  }
+  var relayKeyCache = { bytes: null, key: null };
+  // AES-256-CTR (chiffrement = déchiffrement), compatible
+  // Java Cipher "AES/CTR/NoPadding" + IvParameterSpec(relayIv).
+  async function relayCrypt(keyBytes, seq, side, bytes) {
+    if (!keyBytes || keyBytes.length !== 32) {
+      throw WifiError('Clé d\'appel relais invalide.');
+    }
+    if (relayKeyCache.bytes !== keyBytes || !relayKeyCache.key) {
+      relayKeyCache = { bytes: keyBytes,
+        key: await crypto.subtle.importKey('raw', keyBytes,
+          { name: 'AES-CTR' }, false, ['encrypt', 'decrypt']) };
+    }
+    var out = await crypto.subtle.encrypt(
+      { name: 'AES-CTR', counter: relayIv(seq, side),
+        length: 128 },
+      relayKeyCache.key, bytes);
+    return new Uint8Array(out);
+  }
+  // Fenêtre d'envoi : ~10 derniers chunks, triés par seq,
+  // doublons écrasés par le plus récent.
+  function relayWindow(chunks, max) {
+    var bySeq = {}, order = [];
+    (chunks || []).forEach(function (c) {
+      if (!c || !(typeof c.s === 'number' && c.s >= 0)
+          || typeof c.d !== 'string') return;
+      if (!(c.s in bySeq)) order.push(c.s);
+      bySeq[c.s] = c.d;
+    });
+    order.sort(function (a, b) { return a - b; });
+    var kept = order.slice(-(max || 10));
+    return kept.map(function (seq) {
+      return { s: seq, d: bySeq[seq] };
+    });
+  }
+  function relayPayload(chunks, max) {
+    var window = relayWindow(chunks, max);
+    return { seq: window.length
+        ? window[window.length - 1].s : -1,
+      chunks: window };
+  }
+  // Chunks reçus à partir de nextSeq (inclus), triés,
+  // dédoublonnés ; forme invalide = liste vide.
+  function relayChunksFrom(payload, nextSeq) {
+    if (!payload || !Array.isArray(payload.chunks)) return [];
+    return relayWindow(payload.chunks.filter(function (c) {
+      return c && c.s >= nextSeq;
+    }), 1000);
+  }
+
   // Type MIME deviné depuis l'en-tête du fichier réassemblé : le
   // manifeste MEDIA1 ne transporte pas le format. Photo Android =
   // JPEG, vocal Android = AMR ; vocal iPhone (MediaRecorder) =
@@ -529,10 +939,152 @@
     if (bytes.length > 4 && bytes[0] === 0x1a && bytes[1] === 0x45
         && bytes[2] === 0xdf && bytes[3] === 0xa3) return 'audio/webm';
     if (starts('OggS')) return 'audio/ogg';
+    // AAC brut ADTS (vocaux transcodes web/PC) AVANT le test MP3 :
+    // sync 0xFFF et couche 00, sinon confondu avec du MP3.
+    if (isAdtsHeader(bytes)) return 'audio/aac';
     if (starts('ID3') || (bytes.length > 1 && bytes[0] === 0xff
         && (bytes[1] & 0xe0) === 0xe0)) return 'audio/mpeg';
     if (starts('RIFF') && starts('WAVE', 8)) return 'audio/wav';
     return kind === 'photo' ? 'image/jpeg' : 'audio/mp4';
+  }
+
+  // ---------- Vocal universel (AAC) ----------
+  // Format d'emission commun web/PC/iOS/Android : AAC-LC. Safari
+  // enregistre deja en MP4/AAC (garde tel quel) ; Chrome/Electron
+  // enregistrent en WebM/Opus, illisible par MediaPlayer Android
+  // (4.4.4 comme 17) : app.js transcode alors en AAC-ADTS (.aac)
+  // via WebCodecs, repli WAV 8 bits, repli original en dernier
+  // recours. Fonctions pures ici, testees par
+  // tests/test-voice-universal.js.
+  var AAC_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000,
+    24000, 22050, 16000, 12000, 11025, 8000, 7350];
+  function adtsSampleRateIndex(sampleRate) {
+    return AAC_SAMPLE_RATES.indexOf(sampleRate);
+  }
+  // En-tete ADTS plausible : sync 12 bits, couche toujours 00,
+  // index de frequence valide (0-12), longueur de trame >= 7.
+  function isAdtsHeader(bytes) {
+    if (!bytes || bytes.length < 7) return false;
+    if (bytes[0] !== 0xff || (bytes[1] & 0xf0) !== 0xf0) return false;
+    if (((bytes[1] >> 1) & 0x03) !== 0) return false; // couche != 00 = MP3
+    var sfIndex = (bytes[2] >> 2) & 0x0f;
+    if (sfIndex >= AAC_SAMPLE_RATES.length) return false;
+    var frameLength = ((bytes[3] & 0x03) << 11) | (bytes[4] << 3)
+      | ((bytes[5] >> 5) & 0x07);
+    return frameLength >= 7;
+  }
+  // Format vocal devine depuis l'en-tete : 'aac' (ADTS), 'mp4'
+  // (conteneur ftyp, AAC Safari/Android), 'webm', 'ogg', 'amr',
+  // 'wav', 'mp3' ou 'unknown'.
+  function sniffVoiceFormat(bytes) {
+    if (!bytes || !bytes.length) return 'unknown';
+    function starts(sig, off) {
+      off = off || 0;
+      for (var i = 0; i < sig.length; i++) {
+        if (bytes[off + i] !== sig.charCodeAt(i)) return false;
+      }
+      return true;
+    }
+    if (starts('#!AMR')) return 'amr';
+    if (starts('ftyp', 4)) return 'mp4';
+    if (bytes.length > 3 && bytes[0] === 0x1a && bytes[1] === 0x45
+        && bytes[2] === 0xdf && bytes[3] === 0xa3) return 'webm';
+    if (starts('OggS')) return 'ogg';
+    if (starts('RIFF') && starts('WAVE', 8)) return 'wav';
+    if (isAdtsHeader(bytes)) return 'aac';
+    if (starts('ID3') || (bytes.length > 1 && bytes[0] === 0xff
+        && (bytes[1] & 0xe0) === 0xe0)) return 'mp3';
+    return 'unknown';
+  }
+  // Deja universel (AAC en conteneur MP4 ou brut ADTS) : ne pas
+  // transcoder. Tout le reste (WebM/Opus, Ogg/Opus, AMR, WAV,
+  // MP3, inconnu) doit etre transcode en AAC avant envoi.
+  function needsVoiceTranscode(bytes) {
+    var fmt = sniffVoiceFormat(bytes);
+    return fmt !== 'mp4' && fmt !== 'aac';
+  }
+  // Encapsule une trame AAC-LC brute (sortie WebCodecs
+  // 'mp4a.40.2') en trame ADTS de 7 octets d'en-tete : sync,
+  // profil LC (AudioObjectType 2 -> champ 1), index frequence,
+  // canaux, longueur totale, buffer fullness 0x7FF (VBR).
+  function adtsFrame(frame, sampleRate, channels) {
+    var sfIndex = adtsSampleRateIndex(sampleRate);
+    if (sfIndex < 0) throw new Error('frequence AAC non supportee: '
+      + sampleRate);
+    if (!(channels >= 1 && channels <= 7)) {
+      throw new Error('canaux AAC invalides: ' + channels);
+    }
+    var frameLength = 7 + frame.length;
+    if (frameLength > 0x1fff) throw new Error('trame AAC trop longue');
+    var out = new Uint8Array(frameLength);
+    out[0] = 0xff;
+    out[1] = 0xf1; // sync + MPEG-4 + couche 00 + pas de CRC
+    out[2] = (1 << 6) | (sfIndex << 2) | ((channels >> 2) & 0x01);
+    out[3] = ((channels & 0x03) << 6) | ((frameLength >> 11) & 0x03);
+    out[4] = (frameLength >> 3) & 0xff;
+    out[5] = ((frameLength & 0x07) << 5) | 0x1f;
+    out[6] = 0xfc; // fullness VBR (suite) + 0 bloc brut supplementaire
+    out.set(frame, 7);
+    return out;
+  }
+  // Repli sans WebCodecs : WAV PCM 8 bits mono (lu par Android
+  // 4.4.4/17, Safari, Chrome). samples = flottants -1..1.
+  function encodeWav8(samples, sampleRate) {
+    var out = new Uint8Array(44 + samples.length);
+    var view = new DataView(out.buffer);
+    function writeStr(off, str) {
+      for (var i = 0; i < str.length; i++) {
+        view.setUint8(off + i, str.charCodeAt(i));
+      }
+    }
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + samples.length, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate, true); // octets/s (8 bits mono)
+    view.setUint16(32, 1, true); // bloc alignement
+    view.setUint16(34, 8, true); // bits par echantillon
+    writeStr(36, 'data');
+    view.setUint32(40, samples.length, true);
+    for (var j = 0; j < samples.length; j++) {
+      var v = Math.max(-1, Math.min(1, samples[j] || 0));
+      out[44 + j] = Math.round(128 + v * 127);
+    }
+    return out;
+  }
+  // Frequence WAV 8 bits la plus haute tenant dans maxBytes pour
+  // durationSec secondes (16000/11025/8000), 0 si impossible
+  // (a 8000 Hz, 240 Ko ~= 30 s max : au-dela, garder l'original).
+  function wav8SampleRateFor(durationSec, maxBytes) {
+    if (!(durationSec > 0) || !(maxBytes > 44)) return 0;
+    var rates = [16000, 11025, 8000];
+    for (var i = 0; i < rates.length; i++) {
+      if (44 + Math.ceil(durationSec * rates[i]) <= maxBytes) {
+        return rates[i];
+      }
+    }
+    return 0;
+  }
+  // Reechantillonnage mono par interpolation lineaire (repli si
+  // OfflineAudioContext indisponible, et tests).
+  function resampleMono(samples, fromRate, toRate) {
+    if (fromRate === toRate) return Float32Array.from(samples);
+    var outLen = Math.max(1,
+      Math.round(samples.length * toRate / fromRate));
+    var out = new Float32Array(outLen);
+    var ratio = fromRate / toRate;
+    for (var i = 0; i < outLen; i++) {
+      var pos = i * ratio;
+      var i0 = Math.floor(pos);
+      var i1 = Math.min(samples.length - 1, i0 + 1);
+      var frac = pos - i0;
+      out[i] = samples[i0] * (1 - frac) + samples[i1] * frac;
+    }
+    return out;
   }
   function mediaDataUrl(kind, bytes) {
     return 'data:' + sniffMime(kind, bytes) + ';base64,' + b64(bytes);
@@ -544,7 +1096,17 @@
 
   // ---------- Protocole MantleDB (miroir de Wifi.java) ----------
   // storage : {get(k), set(k,v)} chaînes ; fetchFn injectable (tests).
-  function createClient(storage, fetchFn, base, legacyBase) {
+  function createClient(storage, fetchFn, base, legacyBase, options) {
+    options = options || {};
+    function myCallCaps() {
+      var c = (typeof options.callCaps === 'function')
+        ? options.callCaps() : options.callCaps;
+      if (!c) return detectCallCaps();
+      var clean = cleanCallCaps(c);
+      if (!('acalls' in c)) clean.acalls = clean.calls;
+      if (!clean.platform) clean.platform = 'web';
+      return clean;
+    }
     var customBase = !!base;
     base = base || BASE;
     legacyBase = legacyBase || (customBase ? null : LEGACY_BASE);
@@ -1120,15 +1682,23 @@ function identity() { return loadJson('pm_identity', null); }
       var out = [];
       if (!entry) return out;
       (entry.devices || []).forEach(function (d) {
-        if (d && d.id && d.pub) out.push({
-          id: d.id, pub: d.pub, feat: parseInt(d.feat, 10) || 0,
-          name: d.name || '', added: d.added || 0, seen: d.seen || 0
-        });
+        if (d && d.id && d.pub) {
+          var caps = cleanCallCaps(d);
+          out.push({
+            id: d.id, pub: d.pub, feat: parseInt(d.feat, 10) || 0,
+            name: d.name || '', added: d.added || 0,
+            seen: d.seen || 0,
+            calls: caps.calls, video: caps.video,
+            acalls: caps.acalls, platform: caps.platform,
+            sdk: caps.sdk, os: caps.os
+          });
+        }
       });
       if (!out.length && entry.pub) out.push({
         id: 'legacy', pub: entry.pub,
         feat: parseInt(entry.feat, 10) || 0, name: 'Ancien appareil',
-        added: 0, seen: 0
+        added: 0, seen: 0, calls: false, video: false,
+        acalls: false, platform: '', sdk: 0, os: ''
       });
       return out;
     }
@@ -1140,6 +1710,12 @@ function identity() { return loadJson('pm_identity', null); }
         if (d.name) o.name = d.name;
         if (d.added) o.added = d.added;
         if (d.seen) o.seen = d.seen;
+        if (typeof d.calls === 'boolean') o.calls = d.calls;
+        if (typeof d.video === 'boolean') o.video = d.video;
+        if (typeof d.acalls === 'boolean') o.acalls = d.acalls;
+        if (d.platform) o.platform = d.platform;
+        if (typeof d.sdk === 'number') o.sdk = d.sdk;
+        if (d.os) o.os = d.os;
         return o;
       });
       entry.feat = Math.max(feat, FEAT);
@@ -1147,8 +1723,32 @@ function identity() { return loadJson('pm_identity', null); }
     }
     function myDevice(pub) {
       var now = Date.now();
-      return { id: deviceId(), pub: pub, feat: FEAT, name: 'iPhone web',
-        added: now, seen: now };
+      var caps = myCallCaps();
+      return { id: deviceId(), pub: pub, feat: FEAT,
+        name: caps.platform === 'ios' ? 'iPhone web' : 'Web',
+        added: now, seen: now,
+        calls: caps.calls, video: caps.video,
+        acalls: caps.acalls, platform: caps.platform,
+        sdk: caps.sdk, os: caps.os };
+    }
+    function refreshMyDeviceCaps(mine) {
+      if (!mine) return false;
+      var caps = myCallCaps();
+      var changed = mine.feat < FEAT
+        || mine.calls !== caps.calls
+        || mine.video !== caps.video
+        || mine.acalls !== caps.acalls
+        || (mine.platform || '') !== caps.platform
+        || (mine.sdk || 0) !== caps.sdk
+        || (mine.os || '') !== caps.os;
+      mine.feat = FEAT;
+      mine.calls = caps.calls;
+      mine.video = caps.video;
+      mine.acalls = caps.acalls;
+      mine.platform = caps.platform;
+      mine.sdk = caps.sdk;
+      mine.os = caps.os;
+      return changed;
     }
     function findDevice(devices, id, pub) {
       var found = null;
@@ -1166,7 +1766,9 @@ function identity() { return loadJson('pm_identity', null); }
       if (!list.length) {
         var pub = storage.get('pm_pub_' + pseudo) || '';
         if (pub) list = [{ id: 'legacy', pub: pub,
-          feat: contactProfile(pseudo).feat, name: '' }];
+          feat: contactProfile(pseudo).feat, name: '',
+          calls: false, video: false, acalls: false,
+          platform: '', sdk: 0, os: '' }];
       }
       return list;
     }
@@ -1174,6 +1776,9 @@ function identity() { return loadJson('pm_identity', null); }
       var same = findDevice(devices, mine.id, null);
       if (same) {
         same.pub = mine.pub; same.feat = FEAT; same.name = mine.name;
+        same.calls = mine.calls; same.video = mine.video;
+        same.acalls = mine.acalls; same.platform = mine.platform;
+        same.sdk = mine.sdk; same.os = mine.os;
         same.seen = Date.now();
         if (!same.added) same.added = same.seen;
         return devices;
@@ -1239,12 +1844,11 @@ function identity() { return loadJson('pm_identity', null); }
       var mine = identity() && findDevice(devices, deviceId(), identity().pub);
       if (mine && identity().pub === mine.pub) {
         if (deviceId() !== mine.id) storage.set('pm_device_id', mine.id);
-        // Mise à jour feat:6 : annoncer cet appareil dès le
-        // premier usage (les stories ne sont chiffrées que
-        // pour les appareils feat>=6), une seule écriture.
-        if ((mine.feat || 0) < FEAT
+        // Mise à jour feat:9 : annoncer cet appareil dès le
+        // premier usage (stories feat>=6, appels feat>=7/9 +
+        // capacités calls/acalls), une seule écriture.
+        if (refreshMyDeviceCaps(mine)
             || (parseInt(entry.feat, 10) || 0) < FEAT) {
-          mine.feat = FEAT;
           mine.seen = Date.now();
           putDevices(entry, devices);
           await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
@@ -1273,6 +1877,12 @@ function identity() { return loadJson('pm_identity', null); }
     // GET dir, pour le throttle de rafraîchissement).
     var profileWriteGen = 0; // évite qu'une synchro lente écrase un choix frais
     var receiptUpdates = []; // pseudos dont un Vu vient d'arriver
+    var callSignals = []; // signaux CALL1/CALL2 reçus, pour l'UI
+    function drainCallSignals() {
+      var out = callSignals;
+      callSignals = [];
+      return out;
+    }
     var keyChangedPrompts = []; // 2.9 : cles changees a proposer
     var unreadablePrompts = []; // 3.0 : illisibles gardes en attente
     var newFriendPrompts = [];
@@ -2639,6 +3249,135 @@ var devices = devicesFromEntry(entry);
       return true;
     }
 
+    // ---------- Appels audio WebRTC (feat:7) ----------
+    // Appareils d'un contact (annuaire frais) + verdict appels,
+    // pour le bouton appel : canCall, Android trop ancien…
+    async function contactCallInfo(pseudo) {
+      var resolved = await resolveDestination(pseudo);
+      if (resolved.entry == null) {
+        return { pseudo: resolved.pseudo, exists: false,
+          devices: [], support: callSupportForDevices([]) };
+      }
+      await acceptResolvedKey(pseudo, resolved, false);
+      var devices = devicesFromEntry(resolved.entry).map(function (d) {
+        return { id: d.id, feat: d.feat, name: d.name || '',
+          calls: d.calls === true, video: d.video === true,
+          acalls: d.acalls === true,
+          platform: d.platform || '',
+          sdk: d.sdk || 0, os: d.os || '', seen: d.seen || 0 };
+      });
+      return { pseudo: resolved.pseudo, exists: true,
+        devices: devices, support: callSupportForDevices(devices) };
+    }
+    // Signalisation d'appel chiffrée E2E dans inbox/<contact>
+    // (texte \u0001CALL1|{...}, ctl:"call", jamais affiché, pas
+    // de copie de synchro vers mes autres appareils).
+    // Ciblage strict : offer -> appareils feat>=7 ET calls ;
+    // answer/decline/end/busy -> l'appareil targetDev (celui
+    // qui a envoyé l'offre / répondu) s'il est feat>=7, sinon
+    // les appareils compatibles appels. Jamais d'envoi vers un
+    // appareil feat<7 : il afficherait le texte de contrôle.
+    async function sendCallSignal(to, signal, targetDev) {
+      return sendCallSignalInternal(to, signal, targetDev);
+    }
+    async function sendCallSignalInternal(to, signal, targetDev) {
+      signal = signal || {};
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      var ts = signal.ts || Date.now();
+      var media = signal.media === 'video' ? 'video' : 'audio';
+      // Relais CALL2 : signal.v===2 / transport:"relay" /
+      // relay présent. Sinon CALL1 WebRTC inchangé.
+      var relay = signal.v === 2
+        || signal.transport === 'relay' || !!signal.relay;
+      var text = relay ? buildCall2Signal({
+        id: signal.id, kind: signal.kind, ts: ts,
+        fromDev: deviceId(), key: signal.key,
+        relay: signal.relay
+      }) : buildCallSignal({
+        id: signal.id, kind: signal.kind, sdp: signal.sdp,
+        ts: ts, fromDev: deviceId(), media: media
+      });
+      await assertOwnIdentityCurrent();
+      var recipient = await resolveRecipient(to);
+      var dest = recipient.dest;
+      if (dest === me) {
+        throw WifiError('Tu ne peux pas t\'appeler toi-même.');
+      }
+      if (signal.kind === 'offer' && isBlocked(dest)) {
+        throw WifiError('Tu as bloqué ' + displayId(dest)
+          + '. Débloque cette personne dans Amis pour l\'appeler.');
+      }
+      var targets = [];
+      if (targetDev) {
+        targets = recipient.devices.filter(function (d) {
+          return d.id === targetDev
+            && d.feat >= (relay ? ACALL_FEAT : CALL_FEAT);
+        });
+      }
+      if (!targets.length) {
+        targets = recipient.devices.filter(function (d) {
+          return relay
+            ? (d.feat >= ACALL_FEAT && d.acalls === true)
+            : (d.feat >= CALL_FEAT && d.calls === true
+              && (media !== 'video' || d.video === true));
+        });
+      }
+      if (!targets.length) {
+        throw WifiError(displayId(to)
+          + ' n\'a aucun appareil compatible avec les appels '
+          + (relay ? 'audio relais.'
+            : media === 'video' ? 'vidéo.' : 'audio.'));
+      }
+      var envelopes = [];
+      for (var i = 0; i < targets.length; i++) {
+        var envId = newEnvelopeId();
+        var sealed = await seal(text, targets[i].pub,
+          identity().priv, aad(me, dest, envId, ts));
+        envelopes.push(envelope(envId, me, dest, ts, targets[i].id,
+          deviceId(), 'call', sealed));
+      }
+      await putEnvelopes(dest, envelopes,
+        'La boîte de ' + displayId(to) + ' est pleine de messages non lus. Demande-lui d\'ouvrir Pixel Messages, puis réessaie l\'appel.');
+      // Appeler quelqu'un = contact accepté (comme lui écrire).
+      if (signal.kind === 'offer') acceptLocal(dest);
+      return { dest: dest, transport: relay ? 'relay' : 'webrtc',
+        devices: targets.map(function (d) { return d.id; }) };
+    }
+
+    // ---------- Média relais CALL2 : call/<relay>/a|b ----------
+    // Même namespace que le reste, Cloudflare primaire
+    // seulement (rawRequest sur base, jamais le miroir
+    // Mantle : quota + latence). Chemin strictement borné :
+    // relay 32 hex + côté a/b, rien d'autre n'est exposé.
+    function callRelayPath(relay, side) {
+      if (!/^[0-9a-fA-F]{32}$/.test(String(relay || ''))
+          || (side !== 'a' && side !== 'b')) {
+        throw WifiError('Relais d\'appel invalide.');
+      }
+      return 'call/' + String(relay).toLowerCase() + '/' + side;
+    }
+    async function callRelayRequest(method, relay, side, value) {
+      var path = callRelayPath(relay, side);
+      var body = value == null ? null : JSON.stringify(value);
+      var text = await rawRequest(base, method, path, body, false);
+      if (text == null || !String(text).trim()) return null;
+      try { return JSON.parse(text); }
+      catch (e) { return null; }
+    }
+    async function callRelayPost(relay, side, payload) {
+      var chunks = relayWindow(payload && payload.chunks, 10);
+      return callRelayRequest('POST', relay, side,
+        { seq: chunks.length ? chunks[chunks.length - 1].s : -1,
+          chunks: chunks });
+    }
+    async function callRelayGet(relay, side) {
+      return callRelayRequest('GET', relay, side, null);
+    }
+    async function callRelayDelete(relay, side) {
+      return callRelayRequest('DELETE', relay, side, null);
+    }
+
     // ---------- Médias chiffrés MEDIA1 (miroir de Wifi.java) ----------
 
     // Envoie un média (octets déjà compressés) : morceaux chiffrés
@@ -2942,8 +3681,35 @@ var devices = devicesFromEntry(entry);
                 applyMsgSync(JSON.parse(text.substring(10)));
               } else {
                 var knownSender = isAcceptedSender(m.from);
+                var callSignal = parseCallSignal(text)
+                  || parseCall2Signal(text);
                 var seenReceipt = parseSeen(text);
-                if (seenReceipt && !knownSender) {
+                if (callSignal) {
+                  // Appel CALL1/CALL2 : jamais affiché, aucune
+                  // discussion créée, file pour l'UI seulement
+                  // si expéditeur connu et non bloqué (inconnu/
+                  // bloqué = silence total). Offre > 60 s ou
+                  // trop future ignorée.
+                  if (!callSignal.invalid && !fromMe
+                      && knownSender
+                      && !isBlocked(m.from)
+                      && !isBlocked(threadPseudo)) {
+                    var callAge = Date.now() - callSignal.ts;
+                    var expired = callSignal.kind === 'offer'
+                      && (callAge > CALL_OFFER_TTL_MS
+                        || callAge < -5 * 60 * 1000);
+                    if (!expired) {
+                      callSignals.push({
+                        from: threadPseudo,
+                        fromRaw: m.from,
+                        fromDev: fromDev || callSignal.fromDev || '',
+                        date: m.date,
+                        known: knownSender,
+                        signal: callSignal
+                      });
+                    }
+                  }
+                } else if (seenReceipt && !knownSender) {
                   // Vu d'un inconnu : jamais affiche, jamais de
                   // discussion creee pour un accuse.
                 } else if (seenReceipt) {
@@ -4670,6 +5436,14 @@ async function deleteStory(itemOrId) {
       isBlocked: isBlocked,
       messageRequestStateFor: messageRequestStateFor,
       drainMessageRequestPrompts: drainMessageRequestPrompts,
+      sendCallSignal: sendCallSignal,
+      callRelayPost: callRelayPost,
+      callRelayGet: callRelayGet,
+      callRelayDelete: callRelayDelete,
+      drainCallSignals: drainCallSignals,
+      contactCallInfo: contactCallInfo,
+      myCallCaps: myCallCaps,
+      isAcceptedSender: isAcceptedSender,
       cleanupExpiredProfile: cleanupExpiredProfile,
       localTestExpiresAt: localTestExpiresAt,
       testSessionInfo: testSessionInfo,
@@ -4707,6 +5481,25 @@ async function deleteStory(itemOrId) {
     MSG_REQUEST_MAX: MSG_REQUEST_MAX,
     parseMediaManifest: parseMediaManifest,
     parseSeen: parseSeen,
+    parseCallSignal: parseCallSignal,
+    buildCallSignal: buildCallSignal,
+    parseCall2Signal: parseCall2Signal,
+    buildCall2Signal: buildCall2Signal,
+    newRelaySecrets: newRelaySecrets,
+    muLawEncodeSample: muLawEncodeSample,
+    muLawDecodeSample: muLawDecodeSample,
+    muLawEncode: muLawEncode,
+    muLawDecode: muLawDecode,
+    relayIv: relayIv,
+    relayCrypt: relayCrypt,
+    relayWindow: relayWindow,
+    relayPayload: relayPayload,
+    relayChunksFrom: relayChunksFrom,
+    detectCallCaps: detectCallCaps,
+    callSupportForDevices: callSupportForDevices,
+    CALL_FEAT: CALL_FEAT,
+    ACALL_FEAT: ACALL_FEAT,
+    CALL_OFFER_TTL_MS: CALL_OFFER_TTL_MS,
     cleanDisplayName: cleanDisplayName,
     cleanAvatar: cleanAvatar,
     FEAT: FEAT,
@@ -4714,6 +5507,15 @@ async function deleteStory(itemOrId) {
     AVATAR_MAX_B64: AVATAR_MAX_B64,
     mediaPreview: mediaPreview,
     mediaDataUrl: mediaDataUrl,
+    sniffMime: sniffMime,
+    sniffVoiceFormat: sniffVoiceFormat,
+    needsVoiceTranscode: needsVoiceTranscode,
+    isAdtsHeader: isAdtsHeader,
+    adtsSampleRateIndex: adtsSampleRateIndex,
+    adtsFrame: adtsFrame,
+    encodeWav8: encodeWav8,
+    wav8SampleRateFor: wav8SampleRateFor,
+    resampleMono: resampleMono,
     dataUrlBytes: dataUrlBytes,
     _crypto: {
       generateKeyPair: generateKeyPair, seal: seal, open: open,
