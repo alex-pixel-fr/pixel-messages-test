@@ -89,6 +89,7 @@ export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.no
         for (let i = 0; i < chunks; i++) {
           media.push(`storymedia/${pseudo}/${item.id}/${i}`);
         }
+        media.push(`storyviews/${pseudo}/${item.id}`);
       }
     } catch {}
     for (const key of [`inbox/${pseudo}`, `ack/${pseudo}`,
