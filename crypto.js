@@ -1166,6 +1166,19 @@
     }
 
     var requestTimes = [];
+    // Cache annuaire mémoire (dir/<pseudo> -> {at, entry}),
+    // pour le chemin rapide du signal d'appel uniquement.
+    // Jamais persistant : un appareil révoqué ne doit pas
+    // être ciblé depuis le stockage local.
+    var dirCache = {};
+    function cloneJson(v) {
+      return v == null ? null : JSON.parse(JSON.stringify(v));
+    }
+    function cacheDirEntry(pseudo, entry) {
+      if (entry == null) delete dirCache[pseudo];
+      else dirCache[pseudo] = { at: Date.now(),
+        entry: cloneJson(entry) };
+    }
     var consecutive429 = 0;
     var cooldownUntil = 0;
     var last429At = 0;
@@ -1252,7 +1265,14 @@
       if (!isLegacy) { consecutive429 = 0; cooldownUntil = 0; }
       return text;
     }
-    async function request(method, key, body) {
+    // opts.primaryOnly (signal d'appel uniquement) : serveur
+    // principal seul, aucun miroir ni fusion avec l'ancien
+    // serveur en séquentiel (latence de sonnerie/raccroché).
+    // Les messages gardent le comportement complet.
+    async function request(method, key, body, opts) {
+      if (opts && opts.primaryOnly) {
+        return rawRequest(base, method, key, body, false);
+      }
       if (!legacyBase) return rawRequest(base, method, key, body, false);
       if (method === 'GET') {
         var primary = null, primaryErr = null;
@@ -1319,13 +1339,13 @@
         } catch (e7) { throw primaryPostErr; }
       }
     }
-    async function getJson(key) {
-      var body = await request('GET', key, null);
+    async function getJson(key, opts) {
+      var body = await request('GET', key, null, opts);
       if (body == null || body.trim().length === 0) return null;
       return JSON.parse(body);
     }
-    async function putJson(key, value) {
-      await request('POST', key, JSON.stringify(value));
+    async function putJson(key, value, opts) {
+      await request('POST', key, JSON.stringify(value), opts);
     }
     function migrationUnknownError() {
       var e = WifiError('Migration du serveur en cours : impossible '
@@ -1804,11 +1824,11 @@ function identity() { return loadJson('pm_identity', null); }
     // On verifie donc AVANT envoi/reception/amis : identite
     // perimee = erreur claire, rien n'est envoye, rien n'est
     // acquitte ni purge, le message reste en attente.
-    async function assertOwnIdentityCurrent() {
+    async function assertOwnIdentityCurrent(opts) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
       var entry;
-      try { entry = await getJson('dir/' + me); }
+      try { entry = await getJson('dir/' + me, opts); }
       catch (eMig) {
         if (!eMig.migrationUnknown) throw eMig;
         entry = await republishOwnDirectoryIfMissing();
@@ -1851,12 +1871,12 @@ function identity() { return loadJson('pm_identity', null); }
             || (parseInt(entry.feat, 10) || 0) < FEAT) {
           mine.seen = Date.now();
           putDevices(entry, devices);
-          await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
+          await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry, opts));
         }
       } else if (identity() && entry.pub === identity().pub) {
         devices = addOrReplaceDevice(devices, myDevice(identity().pub));
         putDevices(entry, devices);
-        await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
+        await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry, opts));
       } else {
         var e2 = WifiError('Cet appareil n\'est pas encore connecté à @'
           + me + '. Déconnecte-toi puis reconnecte-toi ici avec ton '
@@ -1868,6 +1888,7 @@ function identity() { return loadJson('pm_identity', null); }
       }
       storage.set('pm_primary_pub', entry.pub || '');
       cacheDevices(me, devicesFromEntry(entry));
+      cacheDirEntry(me, entry);
       return entry;
     }
 
@@ -2023,7 +2044,7 @@ function queueNewFriendPrompt(pseudo) {
     // d'abord, puis GET dir en suivant movedTo (3 sauts max).
     // Retourne {pseudo, entry} (entry = entrée finale, ou null si
     // le pseudo final n'existe pas) et persiste les alias appris.
-    async function resolveDestination(pseudo) {
+    async function resolveDestination(pseudo, opts) {
       pseudo = normalizeIdentifier(pseudo);
       // Un numéro n'est jamais résolu par l'alias local : il peut
       // être délié, seul dir/<numero>.aliasTo fait foi.
@@ -2031,18 +2052,19 @@ function queueNewFriendPrompt(pseudo) {
       var chain = [pseudo];
       if (current !== pseudo) chain.push(current);
       for (var hop = 0; hop <= MAX_REDIRECTS; hop++) {
-        var entry = await getJson('dir/' + current);
+        var entry = await getJson('dir/' + current, opts);
         if (entry == null || entry.removed) {
           return { pseudo: current, entry: null };
         }
         if (isExpiredEntry(entry)
             || (entry.aliasTo && isExpiredEntry(
-              await getJson('dir/' + normalizePseudo(entry.aliasTo))))
+              await getJson('dir/' + normalizePseudo(entry.aliasTo), opts)))
             || (entry.movedTo && isExpiredEntry(
-              await getJson('dir/' + normalizePseudo(entry.movedTo))))) {
+              await getJson('dir/' + normalizePseudo(entry.movedTo), opts)))) {
           await cleanupExpiredProfile(current, entry);
           return { pseudo: current, entry: null };
         }
+        cacheDirEntry(current, entry);
         if (entry.movedFrom) saveAlias(entry.movedFrom, current);
         var movedTo = typeof entry.movedTo === 'string'
           ? normalizePseudo(entry.movedTo) : '';
@@ -2996,13 +3018,16 @@ var devices = devicesFromEntry(entry);
     // ---------- Envoi / réception ----------
     // Destination réelle + clé d'un contact (suit movedTo,
     // épinglage vérifié). Erreur claire si le pseudo n'existe pas.
-    async function resolveRecipient(to) {
+    async function resolveRecipient(to, opts) {
       to = normalizeIdentifier(to);
-      var resolved = await resolveDestination(to);
+      var resolved = await resolveDestination(to, opts);
       if (resolved.entry == null) {
         // Numéro délié/introuvable : jamais de repli cache, la
-        // boîte inbox/<numero> n'est lue par personne.
-        var cached = isPhoneId(to) ? [] : cachedDevices(to);
+        // boîte inbox/<numero> n'est lue par personne. Signal
+        // d'appel : jamais non plus le cache persistant
+        // d'appareils (un appareil révoqué pourrait sonner).
+        var cached = (isPhoneId(to) || (opts && opts.callSignal))
+          ? [] : cachedDevices(to);
         if (cached.length) {
           return {
             dest: isPhoneId(to) ? to : resolveLocalAlias(to),
@@ -3042,13 +3067,17 @@ var devices = devicesFromEntry(entry);
     // copies acquittées (id@dev, ou id seul pour les anciennes
     // enveloppes sans dev), plafond 12 messages distincts
     // non-sync et MAX_BOX_BYTES. onAck(ids) optionnel.
-    async function putEnvelopes(boxPseudo, envelopes, fullMessage, onAck) {
+    // opts.skipAck (signal d'appel) : pas de GET ack, il ne
+    // sert qu'à purger les acquittés. Le GET de vérification
+    // après POST est gardé (anti-écrasement concurrent).
+    async function putEnvelopes(boxPseudo, envelopes, fullMessage, onAck, opts) {
       for (var attempt = 0; attempt < 3; attempt++) {
-        var box = await getJson('inbox/' + boxPseudo);
+        var box = await getJson('inbox/' + boxPseudo, opts);
         var msgs = (box && box.msgs) || [];
         var acked = {};
         try {
-          var ack = await getJson('ack/' + boxPseudo);
+          var ack = (opts && opts.skipAck) ? null
+            : await getJson('ack/' + boxPseudo, opts);
           if (ack && ack.ids) {
             ack.ids.forEach(function (x) { acked[x] = true; });
             if (onAck) onAck(ack.ids);
@@ -3080,8 +3109,8 @@ var devices = devicesFromEntry(entry);
         if (JSON.stringify(newBox).length > MAX_BOX_BYTES) {
           throw WifiError(fullMessage);
         }
-        await putJson('inbox/' + boxPseudo, newBox);
-        var verifyBox = await getJson('inbox/' + boxPseudo);
+        await putJson('inbox/' + boxPseudo, newBox, opts);
+        var verifyBox = await getJson('inbox/' + boxPseudo, opts);
         var verifyKeys = {};
         ((verifyBox && verifyBox.msgs) || []).forEach(function (m) {
           if (m && m.id) verifyKeys[m.id + '@' + (m.dev || '')] = true;
@@ -3277,6 +3306,79 @@ var devices = devicesFromEntry(entry);
     // qui a envoyé l'offre / répondu) s'il est feat>=7, sinon
     // les appareils compatibles appels. Jamais d'envoi vers un
     // appareil feat<7 : il afficherait le texte de contrôle.
+    // ---------- Chemin rapide du signal d'appel ----------
+    // Offer/answer/end ne doivent pas payer 2 GET annuaire
+    // frais + miroir ancien serveur avant de partir (3-5 s de
+    // sonnerie/raccroché). Si dir/<moi> et dir/<dest> sont en
+    // cache mémoire (dirCache, jamais le stockage persistant)
+    // depuis moins de 10 min et sans movedTo/aliasTo, on les
+    // réutilise pour le signal uniquement ; les messages
+    // gardent le chemin frais complet. Cache absent, périmé,
+    // déplacé, profil test expiré, identité/appareil
+    // incohérent ou clé changée : chemin actuel complet, mais
+    // serveur principal seul (aucun mirror/merge ancien
+    // serveur pendant le signal).
+    var CALL_DIR_CACHE_MS = 10 * 60 * 1000;
+    var CALL_SIGNAL_OPTS = { primaryOnly: true, skipAck: true,
+      callSignal: true };
+    function freshCachedDirEntry(pseudo) {
+      var hit = dirCache[pseudo];
+      if (!hit || Date.now() - hit.at > CALL_DIR_CACHE_MS) return null;
+      var entry = cloneJson(hit.entry);
+      if (!entry || entry.removed || entry.movedTo
+          || entry.aliasTo || isExpiredEntry(entry)) return null;
+      return entry;
+    }
+    async function assertOwnIdentityForCallSignal() {
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      var entry = freshCachedDirEntry(me);
+      if (entry && identity() && isTestEntry(entry)) {
+        var mine = findDevice(devicesFromEntry(entry),
+          deviceId(), identity().pub);
+        // Appareil présent, clé identique, capacités déjà
+        // annoncées : rien à republier, aucun GET. Sinon le
+        // chemin complet ré-annonce/ré-ajoute comme avant.
+        if (mine && mine.id === deviceId()
+            && mine.pub === identity().pub
+            && !refreshMyDeviceCaps(mine)
+            && (parseInt(entry.feat, 10) || 0) >= FEAT) {
+          return entry;
+        }
+      }
+      return assertOwnIdentityCurrent(CALL_SIGNAL_OPTS);
+    }
+    async function resolveRecipientForCallSignal(to) {
+      var requested = normalizeIdentifier(to);
+      // Un numéro n'est jamais résolu par l'alias local : son
+      // entrée en cache porterait aliasTo et est rejetée
+      // ci-dessus, donc chemin frais (principal seul).
+      var dest = isPhoneId(requested) ? requested
+        : resolveLocalAlias(requested);
+      var entry = freshCachedDirEntry(dest);
+      if (entry) {
+        var devices = devicesFromEntry(entry);
+        if (devices.length) {
+          try {
+            // Épinglage de clé vérifié comme sur le chemin
+            // frais (local, aucun réseau) ; ciblage depuis
+            // l'entrée mémoire, jamais le cache persistant.
+            var pub = await acceptResolvedKey(requested,
+              { pseudo: dest, entry: entry }, false);
+            if (pub) {
+              return { fromCache: true, recipient: {
+                dest: dest, pub: pub, devices: devices } };
+            }
+          } catch (e) {
+            if (!e.keyChanged) throw e;
+            // Clé différente du cache : revérifier en frais
+            // avant de conclure à un changement de clé.
+          }
+        }
+      }
+      return { fromCache: false,
+        recipient: await resolveRecipient(to, CALL_SIGNAL_OPTS) };
+    }
     async function sendCallSignal(to, signal, targetDev) {
       return sendCallSignalInternal(to, signal, targetDev);
     }
@@ -3298,8 +3400,38 @@ var devices = devicesFromEntry(entry);
         id: signal.id, kind: signal.kind, sdp: signal.sdp,
         ts: ts, fromDev: deviceId(), media: media
       });
-      await assertOwnIdentityCurrent();
-      var recipient = await resolveRecipient(to);
+      await assertOwnIdentityForCallSignal();
+      var resolvedCall = await resolveRecipientForCallSignal(to);
+      var recipient = resolvedCall.recipient;
+      function pickCallTargets(rec) {
+        var picked = [];
+        if (targetDev) {
+          picked = rec.devices.filter(function (d) {
+            return d.id === targetDev
+              && d.feat >= (relay ? ACALL_FEAT : CALL_FEAT);
+          });
+        }
+        if (!picked.length) {
+          picked = rec.devices.filter(function (d) {
+            return relay
+              ? (d.feat >= ACALL_FEAT && d.acalls === true)
+              : (d.feat >= CALL_FEAT && d.calls === true
+                && (media !== 'video' || d.video === true));
+          });
+        }
+        return picked;
+      }
+      var targets = pickCallTargets(recipient);
+      var targetMissing = !!targetDev && !recipient.devices.some(
+        function (d) { return d.id === targetDev; });
+      if (resolvedCall.fromCache
+          && (!targets.length || targetMissing)) {
+        // Cache peut-être périmé (nouvel appareil, appareil
+        // cible inconnu du cache) : une revérification fraîche
+        // avant de refuser ou de sonner les mauvais appareils.
+        recipient = await resolveRecipient(to, CALL_SIGNAL_OPTS);
+        targets = pickCallTargets(recipient);
+      }
       var dest = recipient.dest;
       if (dest === me) {
         throw WifiError('Tu ne peux pas t\'appeler toi-même.');
@@ -3307,21 +3439,6 @@ var devices = devicesFromEntry(entry);
       if (signal.kind === 'offer' && isBlocked(dest)) {
         throw WifiError('Tu as bloqué ' + displayId(dest)
           + '. Débloque cette personne dans Amis pour l\'appeler.');
-      }
-      var targets = [];
-      if (targetDev) {
-        targets = recipient.devices.filter(function (d) {
-          return d.id === targetDev
-            && d.feat >= (relay ? ACALL_FEAT : CALL_FEAT);
-        });
-      }
-      if (!targets.length) {
-        targets = recipient.devices.filter(function (d) {
-          return relay
-            ? (d.feat >= ACALL_FEAT && d.acalls === true)
-            : (d.feat >= CALL_FEAT && d.calls === true
-              && (media !== 'video' || d.video === true));
-        });
       }
       if (!targets.length) {
         throw WifiError(displayId(to)
@@ -3337,8 +3454,20 @@ var devices = devicesFromEntry(entry);
         envelopes.push(envelope(envId, me, dest, ts, targets[i].id,
           deviceId(), 'call', sealed));
       }
-      await putEnvelopes(dest, envelopes,
-        'La boîte de ' + displayId(to) + ' est pleine de messages non lus. Demande-lui d\'ouvrir Pixel Messages, puis réessaie l\'appel.');
+      var fullBoxMessage = 'La boîte de ' + displayId(to)
+        + ' est pleine de messages non lus. Demande-lui '
+        + 'd\'ouvrir Pixel Messages, puis réessaie l\'appel.';
+      try {
+        await putEnvelopes(dest, envelopes, fullBoxMessage,
+          null, CALL_SIGNAL_OPTS);
+      } catch (eFull) {
+        if (!eFull || eFull.message !== fullBoxMessage) throw eFull;
+        // Boîte pleine peut-être d'acquittés non purgés (GET
+        // ack sauté) : un seul réessai avec purge ack, toujours
+        // serveur principal seul. Mêmes ids : aucun doublon.
+        await putEnvelopes(dest, envelopes, fullBoxMessage,
+          null, { primaryOnly: true, callSignal: true });
+      }
       // Appeler quelqu'un = contact accepté (comme lui écrire).
       if (signal.kind === 'offer') acceptLocal(dest);
       return { dest: dest, transport: relay ? 'relay' : 'webrtc',

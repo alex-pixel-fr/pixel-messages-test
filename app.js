@@ -26,14 +26,15 @@
   var openPseudo = null;
   var pollTimer = null;
   var mediaProgress = {}; // id -> "Envoi… 2/5" (transitoire, pas stocké)
-  // Notifications : recherche rapide appli ouverte (1,5 s). En
-  // arrière-plan récent on continue d'essayer au même rythme tant
-  // qu'iOS laisse le JavaScript tourner ; après 2 minutes cachée on
-  // ralentit à 15 s (iOS suspend de toute façon l'appli fermée :
-  // sans serveur Web Push VAPID, pas de notification instantanée
-  // appli fermée, voir la carte Notifications dans les Paramètres).
-  var POLL_MS = 1500;
+  // Relevé des messages et signaux d'appel : appel en cours
+  // (tout état) 700 ms, discussion ouverte 2 s, liste 4 s,
+  // onglet caché 30 s (les navigateurs throttlent de toute
+  // façon les minuteurs cachés). Appli fermée sur iPhone :
+  // aucun relevé et pas de notification instantanée sans
+  // serveur Web Push (voir la carte Notifications).
+  var POLL_MS = 350; // tick local, requêtes throttlées ci-dessous
   var receiveInFlight = false;
+  var lastReceiveAt = 0;
   var firstReceiveDone = false;
   var lastRetryPendingAt = 0;
   var lastPollAt = 0;
@@ -1451,16 +1452,22 @@
       btn.textContent = 'Notifications non disponibles ici';
     }
   }
-  async function showLocalNotification(title, body, pseudo) {
+  // extra (optionnel) : {tag, requireInteraction, vibrate,
+  // data} pour les appels. Ne demande jamais la permission :
+  // sans autorisation déjà accordée, rien n'est affiché.
+  async function showLocalNotification(title, body, pseudo, extra) {
     if (notifPermission() !== 'granted') return false;
+    extra = extra || {};
     var options = {
       body: body,
       icon: 'icon-192.png',
       badge: 'icon-192.png',
-      tag: pseudo ? 'pm-' + pseudo : 'pm-info',
+      tag: extra.tag || (pseudo ? 'pm-' + pseudo : 'pm-info'),
       renotify: true,
-      data: { pseudo: pseudo || null }
+      data: extra.data || { pseudo: pseudo || null }
     };
+    if (extra.requireInteraction) options.requireInteraction = true;
+    if (extra.vibrate) options.vibrate = extra.vibrate;
     try {
       var reg = swRegistration;
       if (!reg && 'serviceWorker' in navigator
@@ -1472,10 +1479,18 @@
         try {
           await reg.showNotification(title, options);
         } catch (e1) {
-          // Options refusées par ce navigateur : forme minimale.
-          await reg.showNotification(title, {
-            body: body, tag: options.tag, data: options.data
-          });
+          try {
+            // vibrate/requireInteraction refusés ici : on
+            // garde au moins tag + data (anti-doublon).
+            await reg.showNotification(title, {
+              body: body, icon: options.icon, badge: options.badge,
+              tag: options.tag, renotify: true, data: options.data
+            });
+          } catch (e1b) {
+            await reg.showNotification(title, {
+              body: body, tag: options.tag, data: options.data
+            });
+          }
         }
         return true;
       }
@@ -1485,7 +1500,15 @@
       try {
         n = new Notification(title, options);
       } catch (e2) {
-        n = new Notification(title, { body: body, tag: options.tag });
+        try {
+          n = new Notification(title, {
+            body: body, icon: options.icon, tag: options.tag,
+            requireInteraction: !!options.requireInteraction,
+            data: options.data
+          });
+        } catch (e2b) {
+          n = new Notification(title, { body: body, tag: options.tag });
+        }
       }
       n.onclick = function () {
         try { window.focus(); } catch (e) {}
@@ -1588,10 +1611,13 @@
     });
   }
 
-  // Un seul relevé à la fois : à 1,5 s, un média lent ne doit pas
-  // faire se chevaucher deux réceptions (doublons / double notif).
+  // Un seul relevé à la fois (garde anti-concurrence) : au
+  // rythme d'appel de 700 ms, un relevé lent ne doit pas faire
+  // s'empiler les réceptions (doublons / double notif) ; le
+  // tick suivant relèvera dès que celui-ci se termine.
   async function receive(showErrors) {
     if (receiveInFlight) return false;
+    lastReceiveAt = Date.now();
     receiveInFlight = true;
     try {
       return await receiveInner(showErrors);
@@ -1798,17 +1824,17 @@
     pollTimer = setInterval(function () {
       if (!client.hasIdentity()) return;
       var now = Date.now();
-      // Arrière-plan récent (< 2 min) : même rythme rapide, tant
-      // qu'iOS laisse le JavaScript tourner, pour notifier dès
-      // l'arrivée. Ensuite on espace à 15 s (iOS suspend de toute
-      // façon l'appli fermée : pas de notification instantanée
-      // sans serveur Web Push VAPID).
-      if (document.hidden && hiddenSince
-          && now - hiddenSince > 120000 && now - lastPollAt < 15000) {
-        return;
+      // Pendant un appel (sonnerie, connexion ou actif),
+      // relevé à 700 ms : réponse et raccroché arrivent par
+      // le même polling, ils ne doivent pas attendre 3 s.
+      // Discussion ouverte 2 s, liste 4 s, caché 30 s.
+      var interval = call ? 700
+        : document.hidden ? 30000
+        : currentView === 'chat' ? 2000 : 4000;
+      if (now - lastReceiveAt >= interval) {
+        lastPollAt = now;
+        receive(false);
       }
-      lastPollAt = now;
-      receive(false);
       retryPendingThrottled();
       checkAcksThrottled(false);
       maybeSendSeen();
@@ -2657,6 +2683,36 @@
         || e.message || 'Appel impossible.');
     }
   }
+  // Notification d'appel entrant, appli ouverte mais onglet
+  // caché (ou visible : bannière système en plus de l'écran
+  // d'appel). Tag unique par appel : un même offer relevé à
+  // plusieurs polls ne renotifie pas, et elle n'écrase pas la
+  // notification de message du même contact. requireInteraction
+  // et vibration si le navigateur les accepte (repli propre
+  // dans showLocalNotification). Aucune permission demandée
+  // ici. Limite honnête : appli fermée sur iPhone, aucun push
+  // n'arrive sans serveur Web Push, donc pas de sonnerie.
+  var notifiedIncomingCalls = {};
+  function notifyIncomingCall(c) {
+    var now = Date.now();
+    Object.keys(notifiedIncomingCalls).forEach(function (id) {
+      if (now - notifiedIncomingCalls[id] > 120000) {
+        delete notifiedIncomingCalls[id];
+      }
+    });
+    if (notifiedIncomingCalls[c.id]) return;
+    notifiedIncomingCalls[c.id] = now;
+    var who = titleFor(c.peer);
+    var idLabel = displayId(c.peer);
+    if (who !== idLabel) who += ' (' + idLabel + ')';
+    showLocalNotification('Appel entrant',
+      who + ' t\'appelle sur Pixel Messages.', c.peer, {
+        tag: 'pm-call-' + c.id,
+        requireInteraction: true,
+        vibrate: [300, 150, 300, 150, 300],
+        data: { pseudo: c.peer, callId: c.id }
+      });
+  }
   function handleIncomingOffer(entry) {
     var sig = entry.signal;
     // Inconnu (ni ami ni contact accepté) : silence total,
@@ -2700,9 +2756,7 @@
     if (navigator.vibrate) {
       try { navigator.vibrate([300, 150, 300]); } catch (e) {}
     }
-    showLocalNotification('Appel entrant',
-      titleFor(c.peer) + ' t\'appelle sur Pixel Messages.',
-      c.peer);
+    notifyIncomingCall(c);
     if (!document.hidden) {
       toast('Appel entrant de ' + titleFor(c.peer), 8000);
     }
