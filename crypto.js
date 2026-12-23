@@ -637,10 +637,10 @@
           return (m.id || '') + '@' + (m.dev || ''); });
         else if (key.indexOf('ack/') === 0) union('ids', function (x) { return x; });
         else if (key === 'find/index') union('users', function (u) {
-          return u.pseudo || u.id || JSON.stringify(u); });
+          return u.p || u.pseudo || u.id || JSON.stringify(u); });
         else if (key.indexOf('dir/') === 0) {
           if ((b.movedTo || b.aliasTo) && !a.movedTo && !a.aliasTo) return legacy;
-          ['name','avatar','phone','test','testExpiresAt','movedFrom'].forEach(function (f) {
+          ['name','avatar','phone','phoneHash','phoneShow','salt','hash','iter','created','pub','test','testExpiresAt','movedFrom'].forEach(function (f) {
             if (a[f] == null && b[f] != null) a[f] = b[f];
           });
           var devs = {}, merged = [];
@@ -694,6 +694,15 @@
           || (mergeable && Date.now() - (legacyCheckedAt[key] || 0) > 60000);
         if (!dueLegacy || Date.now() < legacyPausedUntil) {
           if (primaryErr) throw primaryErr;
+          // 3.12 : Cloudflare 404 + ancien serveur inconnu (pause
+          // apres 429) ne veut PAS dire « n'existe pas ». Pour
+          // l'annuaire et l'index, on refuse de conclure : sinon
+          // un vrai compte en migration parait inexistant et on
+          // pourrait recreer le meme pseudo par-dessus.
+          if (!primary && legacyBase
+              && (key.indexOf('dir/') === 0 || key === 'find/index')) {
+            throw migrationUnknownError();
+          }
           return primary;
         }
         legacyCheckedAt[key] = Date.now();
@@ -710,7 +719,11 @@
           return merged;
         } catch (e3) {
           if (primary) return primary;
-          throw primaryErr || e3;
+          if (primaryErr) throw primaryErr;
+          if (key.indexOf('dir/') === 0 || key === 'find/index') {
+            throw migrationUnknownError();
+          }
+          return primary; // boites/amis : vide temporaire, fusion plus tard
         }
       }
       if (method === 'DELETE') {
@@ -745,6 +758,85 @@
     async function putJson(key, value) {
       await request('POST', key, JSON.stringify(value));
     }
+    function migrationUnknownError() {
+      var e = WifiError('Migration du serveur en cours : impossible '
+        + 'de verifier ce compte pour le moment, mais il n\'est pas '
+        + 'supprime. Reessaie dans une minute, ou ouvre Pixel '
+        + 'Messages sur un appareil deja connecte a ce compte.');
+      e.migrationUnknown = true;
+      e.rateLimited = true;
+      e.retryAfterMs = 60000;
+      return e;
+    }
+    // Lecture/ecriture Cloudflare uniquement, sans miroir ancien
+    // serveur : une entree provisoire ne doit JAMAIS ecraser
+    // l'entree complete (sel/hash du code) encore sur MantleDB.
+    async function getPrimaryJson(key) {
+      var body = await rawRequest(base, 'GET', key, null, false);
+      return body ? JSON.parse(body) : null;
+    }
+    async function putPrimaryJson(key, value) {
+      await rawRequest(base, 'POST', key, JSON.stringify(value), false);
+    }
+    function isProvisionalEntry(entry) {
+      return !!(entry && entry.migratedPending && !entry.hash);
+    }
+    // 3.12 : si mon annuaire n'est pas encore sur Cloudflare et
+    // que l'ancien serveur est injoignable (quota), je republie
+    // une entree provisoire depuis cet appareil deja connecte :
+    // cle publique, appareils, nom/photo, alias numero. Sans
+    // sel/hash (inconnus localement) : la connexion par code sur
+    // un nouvel appareil attend la fusion avec l'ancienne entree,
+    // mais les autres peuvent enfin me trouver et m'ecrire.
+    async function republishOwnDirectoryIfMissing() {
+      var me = myPseudo();
+      var id = identity();
+      if (!me || !id || !id.pub) return null;
+      var testExp = parseInt(storage.get('pm_test_expires_at') || '0', 10) || 0;
+      if (testExp > 0 && Date.now() >= testExp) return null;
+      var existing = await getPrimaryJson('dir/' + me);
+      if (existing) return existing;
+      var profile = myProfile();
+      var entry = {
+        v: 1,
+        pub: storage.get('pm_primary_pub') || id.pub,
+        feat: FEAT,
+        migratedPending: true,
+        migratedAt: Date.now()
+      };
+      if (profile.name) entry.name = profile.name;
+      if (profile.avatar) entry.avatar = profile.avatar;
+      if (testExp > Date.now()) {
+        entry.test = true;
+        entry.testExpiresAt = testExp;
+      }
+      var phone = myPhone();
+      if (isPhoneId(me)) {
+        entry.phoneHash = await sha256Hex(me);
+        entry.phoneShow = myPhoneShown();
+        if (entry.phoneShow) entry.phone = me;
+      } else if (phone) {
+        entry.phoneHash = await sha256Hex(phone);
+        entry.phoneShow = myPhoneShown();
+        if (entry.phoneShow) entry.phone = phone;
+      }
+      putDevices(entry, [myDevice(id.pub)]);
+      await putPrimaryJson('dir/' + me, entry);
+      if (phone && phone !== me) {
+        var alias = await getPrimaryJson('dir/' + phone);
+        if (!alias) {
+          var aliasEntry = { v: 1, aliasTo: me, feat: FEAT,
+            migratedPending: true };
+          if (testExp > Date.now()) {
+            aliasEntry.test = true;
+            aliasEntry.testExpiresAt = testExp;
+          }
+          await putPrimaryJson('dir/' + phone, aliasEntry);
+        }
+      }
+      return entry;
+    }
+
 
     async function deleteJson(key) {
       await request('DELETE', key, null);
@@ -786,7 +878,7 @@
             && pseudos.indexOf(normalizePseudo(u.p || '')) >= 0);
         });
         if (kept.length !== users.length) {
-          await putJson('find/index', { v: 1, users: kept });
+          await putPrimaryJson('find/index', { v: 1, users: kept });
         }
       } catch (e) {}
     }
@@ -1102,7 +1194,13 @@ function identity() { return loadJson('pm_identity', null); }
     async function assertOwnIdentityCurrent() {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
-      var entry = await getJson('dir/' + me);
+      var entry;
+      try { entry = await getJson('dir/' + me); }
+      catch (eMig) {
+        if (!eMig.migrationUnknown) throw eMig;
+        entry = await republishOwnDirectoryIfMissing();
+        if (!entry) throw eMig;
+      }
       if (entry == null) return null;
       if (isExpiredEntry(entry)) {
         await cleanupExpiredProfile(me, entry);
@@ -1141,12 +1239,12 @@ function identity() { return loadJson('pm_identity', null); }
           mine.feat = FEAT;
           mine.seen = Date.now();
           putDevices(entry, devices);
-          await putJson('dir/' + me, entry);
+          await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
         }
       } else if (identity() && entry.pub === identity().pub) {
         devices = addOrReplaceDevice(devices, myDevice(identity().pub));
         putDevices(entry, devices);
-        await putJson('dir/' + me, entry);
+        await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
       } else {
         var e2 = WifiError('Cet appareil n\'est pas encore connecté à @'
           + me + '. Déconnecte-toi puis reconnecte-toi ici avec ton '
@@ -1517,6 +1615,13 @@ var missing = old.some(function (fp) {
         throw WifiError('Le pseudo @' + pseudo + ' a changé : connecte-toi '
           + 'avec @' + resolved.pseudo + ' et ton code secret.');
       }
+      if (!entry.hash || !entry.salt) {
+        throw WifiError('Le compte @' + pseudo + ' est en cours de '
+          + 'migration vers le nouveau serveur : il n\'est pas '
+          + 'supprime. Ouvre Pixel Messages sur un appareil deja '
+          + 'connecte a ce compte, puis reessaie ici dans quelques '
+          + 'minutes.');
+      }
       var actual = await pbkdf2(code, unb64(entry.salt || ''),
         entry.iter || PBKDF2_ITERATIONS);
       if (!constantTimeEquals(unb64(entry.hash || ''), actual)) {
@@ -1582,7 +1687,7 @@ var mine = identity() && findDevice(
           var devices = addOrReplaceDevice(
             devicesFromEntry(entry), myDevice(identity().pub));
           putDevices(entry, devices);
-          await putJson('dir/' + me, entry);
+          await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
         } else {
           throw WifiError('Cet appareil n\'est pas connecté à @' + me
             + '. Reconnecte-toi ici avec ton code secret pour '
@@ -1746,7 +1851,7 @@ function logout() {
                 entry.pub = kept[0].pub;
               }
             }
-            await putJson('dir/' + me, entry);
+            await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
           } catch (e) {}
         })();
       }
@@ -1815,7 +1920,7 @@ function logout() {
         entry.phoneShow = show;
         if (show) entry.phone = phone; else delete entry.phone;
         entry.feat = FEAT;
-        await putJson('dir/' + me, entry);
+        await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
         storage.set('pm_phone', phone);
         storage.set('pm_phone_show', show ? '1' : '0');
         return phone;
@@ -1848,7 +1953,7 @@ function logout() {
       entry.phoneShow = show;
       if (show) entry.phone = phone; else delete entry.phone;
       entry.feat = FEAT;
-      await putJson('dir/' + me, entry);
+      await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
       storage.set('pm_phone', phone);
       storage.set('pm_phone_show', show ? '1' : '0');
       return phone;
@@ -1874,7 +1979,7 @@ function logout() {
         delete entry.phoneHash;
         delete entry.phoneShow;
         entry.feat = FEAT;
-        await putJson('dir/' + me, entry);
+        await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
       }
       clearKey('pm_phone');
       clearKey('pm_phone_show');
@@ -1919,7 +2024,12 @@ function logout() {
         var me = myPseudo();
         if (!me) return null;
         var gen = profileWriteGen;
-        var entry = await getJson('dir/' + me);
+        var entry;
+        try { entry = await getJson('dir/' + me); }
+        catch (eMig) {
+          if (!eMig.migrationUnknown) throw eMig;
+          entry = await republishOwnDirectoryIfMissing();
+        }
         if (entry == null) return null;
         if (isExpiredEntry(entry)) {
           await cleanupExpiredProfile(me, entry);
@@ -1955,7 +2065,7 @@ if (!(parseInt(entry.feat, 10) >= FEAT)
           mine.feat = FEAT;
           mine.seen = Date.now();
           putDevices(entry, devices);
-          await putJson('dir/' + me, entry);
+          await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
         }
         publishSearchIndex(false);
         return myProfile();
@@ -1967,7 +2077,13 @@ if (!(parseInt(entry.feat, 10) >= FEAT)
     async function updateMyDirectory(mutate) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
-      var entry = await getJson('dir/' + me);
+      var entry;
+      try { entry = await getJson('dir/' + me); }
+      catch (eMig) {
+        if (!eMig.migrationUnknown) throw eMig;
+        entry = await republishOwnDirectoryIfMissing();
+        if (!entry) throw eMig;
+      }
       if (entry == null) {
         throw WifiError('Ton pseudo @' + me + ' est introuvable sur le serveur. Reconnecte-toi avec ton code secret.');
       }
@@ -1998,7 +2114,7 @@ var devices = devicesFromEntry(entry);
       putDevices(entry, devices);
       cacheDevices(me, devices);
       profileWriteGen++;
-      await putJson('dir/' + me, entry);
+      await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
       var profile = profileFromEntry(entry);
       saveMyProfile(profile.name, profile.avatar);
       return myProfile();
@@ -2051,7 +2167,7 @@ var devices = devicesFromEntry(entry);
         mine.feat = FEAT;
         mine.seen = Date.now();
         putDevices(entry, devices);
-        await putJson('dir/' + me, entry);
+        await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
         cacheDevices(me, devices);
         storage.set('pm_dir_refresh', String(Date.now()));
       } catch (e) {}
@@ -2991,7 +3107,7 @@ var devices = devicesFromEntry(entry);
             return byPseudo[p];
           }).sort(function (a, b) { return (b.at || 0) - (a.at || 0); })
             .slice(0, 200);
-          await putJson('find/index', { v: 1, users: list });
+          await putPrimaryJson('find/index', { v: 1, users: list });
           var verify = await getJson('find/index');
           var present = verify && (verify.users || []).some(function (u) {
             return u && u.p === me;

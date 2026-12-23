@@ -37,7 +37,12 @@ export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.no
         if (err && !primary) throw err;
         return primary;
       }
-      const legacy = await raw(legacyBase, method, key, body).catch(() => null);
+      let legacy = null, legacyErr = null;
+      try { legacy = await raw(legacyBase, method, key, body); }
+      catch (e) { legacyErr = e; }
+      if (legacyErr && (key.startsWith('dir/') || key === 'find/index')) {
+        throw legacyErr; // inconnu != inexistant : aucune suppression
+      }
       if (legacy) { try { await raw(base, 'POST', key, legacy); } catch {} }
       return legacy;
     }
@@ -49,7 +54,11 @@ export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.no
       return null;
     }
     const out = await raw(base, method, key, body);
-    if (legacyBase) { try { await raw(legacyBase, method, key, body); } catch {} }
+    // Index : Cloudflare seul, un index partiel ne doit jamais
+    // ecraser l'index complet encore sur l'ancien serveur.
+    if (legacyBase && key !== 'find/index') {
+      try { await raw(legacyBase, method, key, body); } catch {}
+    }
     return out;
   }
   const get = key => req('GET', key);
