@@ -1,12 +1,17 @@
 // Nettoyage des profils Pixel Messages TEST expirés (1 h).
-// Lancé par GitHub Actions toutes les 5 minutes dans le dépôt du
-// site test. Il lit find/index (profils test publiés à la création),
-// puis supprime annuaire, alias, inbox, ack, amis, médias en
-// attente et copies envoyées suivies dans testBoxes.
-// Aucun accès au namespace du vrai Pixel Messages.
-const BASE = process.env.PIXEL_MESSAGES_TEST_BASE
-  || 'https://mantledb.sh/v2/pixel-messages-test-8313827cb244ff9c6cdaf7f52b1c2faf/';
-const TTL = 60 * 60 * 1000;
+// Le site test est relié au VRAI backend pour pouvoir écrire
+// aux vrais profils Android/iPhone. Sécurité absolue : seuls
+// les profils marqués test:true avec testExpiresAt dépassé
+// sont supprimés. Un vrai profil (sans ces champs) n'est
+// jamais supprimé, quelle que soit sa date de création.
+// Lancé par GitHub Actions toutes les 5 minutes : lit
+// find/index, ne traite que les entrées marquées test, puis
+// supprime annuaire, alias pointant vers le profil test,
+// inbox, ack, amis, stories et médias en attente du profil
+// test. Les messages déjà livrés chez de vrais destinataires
+// ne sont pas touchés.
+const BASE = process.env.PIXEL_MESSAGES_BASE
+  || 'https://mantledb.sh/v2/pixel-messages-93bf60873222edb8175d2c52f1dd19c5/';
 
 export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.now()) {
   async function req(method, key, body) {
@@ -25,10 +30,10 @@ export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.no
   const get = key => req('GET', key);
   const put = (key, value) => req('POST', key, value);
   const del = async key => { try { await req('DELETE', key); } catch {} };
-  const expiresAt = entry => entry
-    ? (Number(entry.testExpiresAt) || (Number(entry.created) ? Number(entry.created) + TTL : 0))
-    : 0;
-  const expired = entry => expiresAt(entry) > 0 && now >= expiresAt(entry);
+  const isTest = entry => !!(entry && entry.test === true
+    && Number(entry.testExpiresAt) > 0);
+  const expired = entry => isTest(entry)
+    && now >= Number(entry.testExpiresAt);
 
   async function deleteBoxes(pseudo) {
     const media = [];
@@ -42,26 +47,22 @@ export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.no
         }
       }
     } catch {}
-    for (const key of [`inbox/${pseudo}`, `ack/${pseudo}`, `friends/${pseudo}`, ...media]) {
+    try {
+      const stories = await get(`stories/${pseudo}`);
+      for (const item of (stories?.items || [])) {
+        if (!item?.id) continue;
+        const chunks = Math.min(Number(item.chunks) || 24, 24);
+        for (let i = 0; i < chunks; i++) {
+          media.push(`storymedia/${pseudo}/${item.id}/${i}`);
+        }
+      }
+    } catch {}
+    for (const key of [`inbox/${pseudo}`, `ack/${pseudo}`,
+      `friends/${pseudo}`, `stories/${pseudo}`, ...media]) {
       await del(key);
     }
   }
-  async function purgeSent(pseudo, entry) {
-    for (const dest of (entry?.testBoxes || [])) {
-      if (!dest || dest === pseudo) continue;
-      for (const [kind, field] of [['inbox', 'msgs'], ['friends', 'reqs']]) {
-        try {
-          const box = await get(`${kind}/${dest}`);
-          const items = box?.[field] || [];
-          const kept = items.filter(m => !m || m.from !== pseudo);
-          if (kept.length !== items.length) {
-            if (kept.length) await put(`${kind}/${dest}`, { v: 1, [field]: kept });
-            else await del(`${kind}/${dest}`);
-          }
-        } catch {}
-      }
-    }
-  }
+
   async function cleanupProfile(pseudo, seen = new Set()) {
     if (!pseudo || seen.has(pseudo)) return false;
     seen.add(pseudo);
@@ -75,13 +76,20 @@ export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.no
         await del(`dir/${pseudo}`);
         return true;
       }
+      if (expired(entry)) {
+        await del(`dir/${pseudo}`);
+        return true;
+      }
       return false;
     }
     if (entry.movedTo) {
       const dest = String(entry.movedTo);
       const destEntry = await get(`dir/${dest}`);
-      if (expired(entry) || expired(destEntry)) {
-        if (destEntry) await cleanupProfile(dest, seen);
+      let destCleaned = false;
+      if (expired(destEntry)) {
+        destCleaned = await cleanupProfile(dest, seen);
+      }
+      if (destCleaned || expired(entry)) {
         await deleteBoxes(pseudo);
         await del(`dir/${pseudo}`);
         return true;
@@ -89,12 +97,20 @@ export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.no
       return false;
     }
     if (!expired(entry)) return false;
-    await purgeSent(pseudo, entry);
     await deleteBoxes(pseudo);
-    if (entry.phone) await del(`dir/${entry.phone}`);
+    if (entry.phone) {
+      const alias = await get(`dir/${entry.phone}`);
+      if (alias && String(alias.aliasTo || '') === pseudo) {
+        await del(`dir/${entry.phone}`);
+      }
+    }
     if (entry.movedFrom) {
-      await deleteBoxes(String(entry.movedFrom));
-      await del(`dir/${entry.movedFrom}`);
+      const old = String(entry.movedFrom);
+      const oldEntry = await get(`dir/${old}`);
+      if (oldEntry && String(oldEntry.movedTo || '') === pseudo) {
+        await deleteBoxes(old);
+        await del(`dir/${old}`);
+      }
     }
     await del(`dir/${pseudo}`);
     return true;
@@ -107,11 +123,22 @@ export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.no
   for (const user of users) {
     const pseudo = user?.p;
     if (!pseudo) continue;
+    // Entrées réelles : jamais touchées, jamais retirées.
+    if (user.test !== true) {
+      kept.push(user);
+      continue;
+    }
     const entry = await get(`dir/${pseudo}`);
-    if (!entry || expired(entry) || (user.exp && now >= Number(user.exp))) {
-      if (entry) await cleanupProfile(pseudo);
+    if (!entry) {
+      removed.push(pseudo);
+    } else if (expired(entry)
+        || (entry.aliasTo && expired(await get(`dir/${entry.aliasTo}`)))
+        || (entry.movedTo && expired(await get(`dir/${entry.movedTo}`)))) {
+      await cleanupProfile(pseudo);
       removed.push(pseudo);
     } else {
+      // Profil test pas encore expiré, ou pseudo recréé en
+      // vrai profil entre-temps : on garde l'entrée d'index.
       kept.push(user);
     }
   }
@@ -121,5 +148,5 @@ export async function cleanupExpired(fetchFn = fetch, base = BASE, now = Date.no
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const result = await cleanupExpired();
-  console.log(`Profils test vérifiés: ${result.checked}; supprimés: ${result.removed.length}`);
+  console.log(`Profils vérifiés: ${result.checked}; profils test supprimés: ${result.removed.length}`);
 }

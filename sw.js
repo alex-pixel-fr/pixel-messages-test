@@ -3,7 +3,7 @@
 // app.js quand un message arrive appli ouverte / récemment en
 // arrière-plan). Les messages passent toujours par le réseau,
 // jamais en cache.
-var CACHE = 'pixel-messages-test-v1';
+var CACHE = 'pixel-messages-test-v2';
 var SHELL = [
   '.', 'index.html', 'style.css', 'app.js', 'crypto.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png',

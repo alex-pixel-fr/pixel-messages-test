@@ -2,8 +2,10 @@
 (function () {
   'use strict';
   var PM = window.PixelMessagesWifi;
-  // Stockage local préfixé : même domaine GitHub Pages que le vrai
-  // site, mais aucune identité/historique partagé avec lui.
+  // Stockage local préfixé : même domaine GitHub Pages que le
+  // vrai site, mais identité/historique test séparés. Le
+  // backend, lui, est le vrai : on peut écrire aux vrais
+  // profils Android/iPhone.
   var storage = {
     get: function (k) { try { return localStorage.getItem('pmtest_' + k); } catch (e) { return null; } },
     set: function (k, v) { try { localStorage.setItem('pmtest_' + k, v); } catch (e) {} },
@@ -71,7 +73,7 @@
   }
   function busy(on) { $('busy').classList.toggle('hidden', !on); }
 
-  // ---------- Version test : compte à rebours 1 h ----------
+  // ---------- Site test : compte à rebours 1 h ----------
   var testExpiresAt = client.localTestExpiresAt
     ? client.localTestExpiresAt() : 0;
   var testExpiryBusy = false;
@@ -89,21 +91,22 @@
     var el = $('testBanner');
     if (!el) return;
     if (!client.hasIdentity()) {
-      el.textContent = 'VERSION TEST — chaque profil est supprimé '
-        + '1 heure après sa création. Le pseudo pourra ensuite '
-        + 'être réutilisé.';
+      el.textContent = 'VERSION TEST reliée aux vrais comptes — '
+        + 'crée un pseudo test ici (supprimé après 1 heure), '
+        + 'puis écris à un vrai pseudo Android/iPhone. Les '
+        + 'vrais profils ne sont jamais supprimés.';
       return;
     }
     if (!testExpiresAt) {
-      el.textContent = 'VERSION TEST — profil éphémère, '
-        + 'suppression 1 heure après sa création.';
+      el.textContent = 'VERSION TEST — vérification du profil…';
       return;
     }
     var remaining = testExpiresAt - Date.now();
     el.textContent = remaining > 0
-      ? 'VERSION TEST — ce profil sera supprimé dans '
-        + fmtCountdown(remaining) + '.'
-      : 'VERSION TEST — profil expiré, suppression en cours…';
+      ? 'VERSION TEST — ce profil test sera supprimé dans '
+        + fmtCountdown(remaining)
+        + '. Les vrais profils ne sont jamais supprimés.'
+      : 'VERSION TEST — profil test expiré, suppression en cours…';
   }
   async function expireTestNow() {
     if (testExpiryBusy || !client.hasIdentity()) return;
@@ -113,7 +116,7 @@
       stopPolling();
       stopAllVoices(true);
       if (recorder) finishRecording(true);
-      await client.expireMyTestProfile();
+      var result = await client.expireMyTestProfile();
       openPseudo = null;
       storage.clearTest();
       testExpiresAt = 0;
@@ -121,8 +124,11 @@
       $('loginBox').classList.add('hidden');
       show('onboarding');
       renderTestBanner();
-      toast('Profil test expiré et supprimé. Tu peux recréer le '
-        + 'même pseudo.', 9000);
+      toast(result && result.localOnly
+        ? 'Session test locale effacée. Aucun vrai profil '
+          + 'n\'a été supprimé. Crée un pseudo test ici.'
+        : 'Profil test expiré et supprimé. Tu peux recréer le '
+          + 'même pseudo.', 9000);
     } catch (e) {
       toast('Profil test expiré : suppression impossible pour le '
         + 'moment, nouvel essai automatique.');
@@ -167,7 +173,8 @@
   }
   // Avatar rond : photo si le contact en a une, sinon lettre.
   function avatarHtml(pseudo, extraClass) {
-    var profile = client.contactProfile(pseudo);
+    var profile = pseudo === client.myPseudo()
+      ? client.myProfile() : client.contactProfile(pseudo);
     var inner = profile.avatar
       ? '<img src="data:image/jpeg;base64,' + esc(profile.avatar)
         + '" alt="">'
@@ -291,7 +298,7 @@
       $('title').textContent = 'Paramètres';
       $('subtitle').textContent = '';
     } else {
-      $('title').textContent = 'Pixel Messages Test';
+      $('title').textContent = 'Pixel Messages';
       $('subtitle').textContent = client.myPseudo()
         ? 'Ton compte : ' + displayId(client.myPseudo()) : '';
     }
@@ -358,6 +365,8 @@
     updateBadge();
     renderFriends();
     refreshListProfiles(convs);
+    renderStories();
+    refreshStories(false);
   }
 
   // Nom/photo/feat des contacts de la liste, en arrière-plan
@@ -388,6 +397,237 @@
 
 
 
+  // ---------- Stories 24 h ----------
+  var storyGroups = [];
+  var storiesLoading = false;
+  var storiesError = '';
+  var storiesLoaded = false;
+  var lastStoriesFetchAt = 0;
+  var storyPublishing = false;
+  var storyViewer = null; // {group, index, url}
+  function storyAuthorLabel(owner) {
+    if (owner === client.myPseudo()) return 'Moi';
+    return contactName(owner) || displayId(owner);
+  }
+  function renderStories() {
+    var row = $('storiesRow');
+    if (!row) return;
+    var me = client.myPseudo() || '';
+    var myProfile = client.myProfile();
+    var myInner = myProfile.avatar
+      ? '<img src="data:image/jpeg;base64,' + esc(myProfile.avatar) + '" alt="">'
+      : esc((myProfile.name || me || '?').charAt(0));
+    var html = '<button class="story-tile" type="button" id="storyAddBtn"'
+      + (storyPublishing ? ' disabled' : '') + '>'
+      + '<span class="story-ring story-add-ring">+</span>'
+      + '<span class="story-tile-label">Ajouter</span></button>';
+    storyGroups.forEach(function (g) {
+      var inner;
+      if (g.mine) {
+        inner = myInner;
+      } else {
+        var profile = client.contactProfile(g.owner);
+        inner = profile.avatar
+          ? '<img src="data:image/jpeg;base64,' + esc(profile.avatar) + '" alt="">'
+          : esc(storyAuthorLabel(g.owner).charAt(0));
+      }
+      html += '<button class="story-tile" type="button" data-story-owner="'
+        + esc(g.owner) + '"><span class="story-ring">'
+        + '<span class="avatar">' + inner + '</span></span>'
+        + '<span class="story-tile-label">'
+        + esc(storyAuthorLabel(g.owner)) + '</span></button>';
+    });
+    row.innerHTML = html;
+    var status = $('storiesStatus');
+    if (storyPublishing) {
+      // Le texte de progression est posé par la publication.
+    } else if (storiesLoading && !storiesLoaded) {
+      status.textContent = 'Chargement des stories…';
+    } else if (storiesError) {
+      status.innerHTML = 'Stories indisponibles : ' + esc(storiesError)
+        + ' <button class="friend-btn secondary" type="button"'
+        + ' id="storiesRetryBtn">Réessayer</button>';
+      var retry = $('storiesRetryBtn');
+      if (retry) retry.addEventListener('click', function () {
+        refreshStories(true);
+      });
+    } else if (!storyGroups.length) {
+      status.textContent = 'Aucune story pour le moment. '
+        + 'Ajouter : photo ou vidéo MP4/MOV, 720 Ko et 30 s max, visible 24 h.';
+    } else {
+      status.textContent = 'Stories visibles 24 h par tes amis et contacts.';
+    }
+    var addBtn = $('storyAddBtn');
+    if (addBtn) addBtn.addEventListener('click', function () {
+      if (!client.hasIdentity()) return toast('Crée d\'abord ton compte.');
+      $('storyInput').click();
+    });
+    Array.prototype.forEach.call(
+      row.querySelectorAll('[data-story-owner]'), function (btn) {
+        btn.addEventListener('click', function () {
+          openStoryViewer(btn.getAttribute('data-story-owner'));
+        });
+      });
+  }
+  async function refreshStories(force) {
+    if (!client.hasIdentity() || storiesLoading) return;
+    var now = Date.now();
+    if (!force && storiesLoaded && now - lastStoriesFetchAt < 30000) return;
+    storiesLoading = true;
+    lastStoriesFetchAt = now;
+    renderStories();
+    try {
+      storyGroups = await client.listStories();
+      storiesLoaded = true;
+      storiesError = '';
+    } catch (e) {
+      storiesError = e.message;
+    } finally {
+      storiesLoading = false;
+      renderStories();
+    }
+  }
+  function fmtStoryExpiry(exp) {
+    var ms = exp - Date.now();
+    if (ms <= 0) return 'Expirée';
+    var min = Math.ceil(ms / 60000);
+    if (min < 60) return 'Expire dans ' + min + ' min';
+    var h = Math.floor(min / 60), m = min % 60;
+    return 'Expire dans ' + h + ' h' + (m ? ' ' + ('0' + m).slice(-2) : '');
+  }
+  function closeStoryViewer() {
+    if (storyViewer && storyViewer.url) {
+      URL.revokeObjectURL(storyViewer.url);
+    }
+    storyViewer = null;
+    $('storyMedia').innerHTML = '';
+    $('storyOverlay').classList.add('hidden');
+  }
+  async function showStoryItem() {
+    if (!storyViewer) return;
+    var group = storyViewer.group;
+    var item = group.items[storyViewer.index];
+    if (!item) return closeStoryViewer();
+    if (storyViewer.url) URL.revokeObjectURL(storyViewer.url);
+    storyViewer.url = null;
+    $('storyMedia').innerHTML = '';
+    fillAvatarEl($('storyAvatar'), storyAuthorLabel(group.owner),
+      group.owner,
+      group.mine ? client.myProfile().avatar
+        : client.contactProfile(group.owner).avatar);
+    $('storyAuthor').textContent = storyAuthorLabel(group.owner)
+      + (group.items.length > 1
+        ? ' · ' + (storyViewer.index + 1) + '/' + group.items.length : '');
+    $('storyExpiry').textContent = fmtStoryExpiry(item.exp)
+      + ' · ' + fmtTime(item.date);
+    $('storyDelete').classList.toggle('hidden', !group.mine);
+    $('storyPrev').disabled = storyViewer.index <= 0;
+    $('storyNext').disabled = storyViewer.index >= group.items.length - 1;
+    $('storyStatus').textContent = 'Chargement…';
+    var viewerRef = storyViewer;
+    try {
+      var fetched = await client.fetchStory(item, function (done, total) {
+        if (storyViewer === viewerRef) {
+          $('storyStatus').textContent =
+            'Chargement… ' + done + '/' + total;
+        }
+      });
+      if (storyViewer !== viewerRef) return;
+      var blob = new Blob([fetched.data], { type: fetched.mime });
+      storyViewer.url = URL.createObjectURL(blob);
+      $('storyMedia').innerHTML = fetched.kind === 'video'
+        ? '<video controls autoplay playsinline src="'
+          + storyViewer.url + '"></video>'
+        : '<img alt="Story" src="' + storyViewer.url + '">';
+      $('storyStatus').textContent = '';
+    } catch (e) {
+      if (storyViewer === viewerRef) {
+        $('storyStatus').textContent = e.message;
+      }
+    }
+  }
+  function openStoryViewer(owner) {
+    var group = null;
+    storyGroups.forEach(function (g) {
+      if (g.owner === owner) group = g;
+    });
+    if (!group) return;
+    storyViewer = { group: group, index: 0, url: null };
+    $('storyOverlay').classList.remove('hidden');
+    showStoryItem();
+  }
+  function videoFileInfo(file) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var video = document.createElement('video');
+      video.preload = 'metadata';
+      video.onloadedmetadata = function () {
+        var dur = video.duration;
+        URL.revokeObjectURL(url);
+        resolve(dur);
+      };
+      video.onerror = function () {
+        URL.revokeObjectURL(url);
+        reject(new Error('vidéo illisible par Safari (MP4/MOV attendu)'));
+      };
+      video.src = url;
+    });
+  }
+  async function doStoryChosen(file) {
+    if (!file || storyPublishing) return;
+    var isVideo = (file.type && file.type.indexOf('video/') === 0)
+      || /\.(mp4|mov)$/i.test(file.name || '');
+    storyPublishing = true;
+    renderStories();
+    try {
+      var kind, mime, bytes, dur = 0;
+      if (isVideo) {
+        kind = 'video';
+        mime = file.type || (/\.mov$/i.test(file.name || '')
+          ? 'video/quicktime' : 'video/mp4');
+        if (mime !== 'video/mp4' && mime !== 'video/quicktime') {
+          throw new Error('vidéo MP4 ou MOV uniquement, sans transcodage');
+        }
+        if (file.size > 720000) {
+          throw new Error('vidéo trop lourde : 720 Ko maximum, '
+            + 'sans transcodage (une vidéo normale est presque '
+            + 'toujours trop lourde)');
+        }
+        $('storiesStatus').textContent = 'Vérification de la vidéo…';
+        var duration = await videoFileInfo(file);
+        if (!isFinite(duration) || duration <= 0) {
+          throw new Error('durée de vidéo illisible');
+        }
+        if (duration > PM.STORY_VIDEO_MAX_SEC) {
+          throw new Error('vidéo trop longue : 30 secondes maximum');
+        }
+        dur = Math.round(duration);
+        bytes = new Uint8Array(await file.arrayBuffer());
+      } else {
+        kind = 'photo';
+        mime = 'image/jpeg';
+        $('storiesStatus').textContent = 'Préparation de la photo…';
+        bytes = await compressPhoto(file, 1080, 720000);
+      }
+      $('storiesStatus').textContent = 'Publication de la story…';
+      await client.publishStory(kind, mime, bytes, dur,
+        function (done, total) {
+          $('storiesStatus').textContent =
+            'Publication… ' + done + '/' + total + ' morceaux';
+        });
+      toast('Story publiée pour 24 h.'
+        + (mime === 'video/quicktime'
+          ? ' MOV : elle peut ne pas se lire sur Android.' : ''));
+      storyPublishing = false;
+      await refreshStories(true);
+    } catch (e) {
+      storyPublishing = false;
+      renderStories();
+      toast(e.message);
+    }
+  }
+
+
   // ---------- Amis ----------
   var friendResults = [];
   var friendQuery = '';
@@ -410,6 +650,8 @@
         + '<button class="friend-btn secondary" '
         + 'data-friend-action="cancel" data-pseudo="'
         + esc(f.pseudo) + '">Annuler</button>';
+    } else if (client.isBlocked && client.isBlocked(f.pseudo)) {
+      actions = '<span class="hint">Bloqué</span>';
     } else {
       actions = '<button class="friend-btn" data-friend-action="add"'
         + ' data-pseudo="' + esc(f.pseudo) + '">Ajouter</button>';
@@ -455,12 +697,155 @@
         });
       });
   }
+  // ---------- Demandes de message (inconnus) ----------
+  var messageRequestsOpen = false;
+  function setCountCircle(id, n) {
+    var el = $(id);
+    if (!el) return;
+    el.textContent = String(n);
+    el.classList.toggle('hidden', !(n > 0));
+  }
+  function msgRequestHtml(req) {
+    var label = contactName(req.pseudo) || req.name
+      || displayId(req.pseudo);
+    var bubbles = req.msgs.map(function (m) {
+      if (m.kind === 'photo' && m.media) {
+        return '<div class="msg-request-bubble"><img class="req-photo" src="'
+          + esc(m.media) + '" alt="Photo"></div>';
+      }
+      if (m.kind === 'voice') {
+        return '<div class="msg-request-bubble">Message vocal'
+          + (m.dur ? ' · ' + fmtDur(m.dur) : '') + '</div>';
+      }
+      return '<div class="msg-request-bubble">' + esc(m.body || '')
+        + '</div>';
+    }).join('');
+    return '<div class="msg-request">'
+      + '<div class="msg-request-head">' + avatarHtml(req.pseudo)
+      + '<div class="conv-main"><div class="conv-name">' + esc(label)
+      + '</div><div class="conv-last">' + esc(displayId(req.pseudo))
+      + ' · ' + req.count + ' message' + (req.count > 1 ? 's' : '')
+      + ' (max ' + PM.MSG_REQUEST_MAX + ')'
+      + (req.overflow
+        ? ' · ' + req.overflow + ' de plus jeté'
+          + (req.overflow > 1 ? 's' : '') : '')
+      + '</div></div></div>'
+      + '<div class="msg-request-msgs">' + bubbles + '</div>'
+      + '<div class="msg-request-actions">'
+      + '<button class="friend-btn" data-msgreq-action="accept" data-pseudo="'
+      + esc(req.pseudo) + '">Accepter</button>'
+      + '<button class="friend-btn secondary" data-msgreq-action="ignore" data-pseudo="'
+      + esc(req.pseudo) + '">Ignorer</button>'
+      + '<button class="friend-btn danger" data-msgreq-action="block" data-pseudo="'
+      + esc(req.pseudo) + '">Bloquer</button>'
+      + '</div></div>';
+  }
+  function bindMessageRequestActions(root) {
+    Array.prototype.forEach.call(
+      root.querySelectorAll('[data-msgreq-action]'), function (btn) {
+        btn.addEventListener('click', async function () {
+          var pseudo = btn.getAttribute('data-pseudo');
+          var action = btn.getAttribute('data-msgreq-action');
+          if (action === 'ignore' && !window.confirm(
+              'Ignorer la demande de ' + displayId(pseudo)
+              + ' ? Ses messages seront supprimés et il sera mis '
+              + 'en silence 30 jours.')) return;
+          if (action === 'block' && !window.confirm(
+              'Bloquer ' + displayId(pseudo)
+              + ' ? Il ne pourra plus t\'envoyer de messages, de '
+              + 'demandes d\'ami ni de stories visibles ici. '
+              + 'Tu pourras le débloquer dans Amis.')) return;
+          busy(true);
+          try {
+            if (action === 'accept') {
+              await client.acceptMessageRequest(pseudo);
+              busy(false);
+              toast('Demande acceptée : discussion ouverte avec '
+                + displayId(pseudo) + '.');
+              renderFriends();
+              renderList();
+              openChat(pseudo);
+              return;
+            } else if (action === 'ignore') {
+              await client.refuseMessageRequest(pseudo);
+              toast('Demande de ' + displayId(pseudo)
+                + ' ignorée (silence 30 jours).');
+            } else if (action === 'block') {
+              await client.blockUser(pseudo);
+              toast(displayId(pseudo) + ' bloqué.');
+              refreshStories(true);
+            }
+            renderFriends();
+            updateBadge();
+          } catch (e) {
+            toast(e.message);
+          } finally {
+            busy(false);
+          }
+        });
+      });
+    Array.prototype.forEach.call(
+      root.querySelectorAll('.req-photo'), function (img) {
+        img.addEventListener('click', function () {
+          $('photoOverlayImg').src = img.src;
+          $('photoOverlay').classList.remove('hidden');
+        });
+      });
+  }
+  function renderMessageRequests() {
+    var requests = client.hasIdentity() ? client.messageRequests() : [];
+    setCountCircle('menuMessageRequestsCount', requests.length);
+    $('messageRequestsTitle').textContent = 'Demandes de message'
+      + (requests.length ? ' (' + requests.length + ')' : '');
+    $('messageRequestsCard').classList.toggle('hidden',
+      !messageRequestsOpen);
+    $('menuMessageRequestsBtn').setAttribute('aria-expanded',
+      messageRequestsOpen ? 'true' : 'false');
+    $('messageRequests').innerHTML = requests.length
+      ? requests.map(msgRequestHtml).join('')
+      : '<p class="friend-empty">Aucune demande de message.</p>';
+    bindMessageRequestActions($('messageRequests'));
+    var blocked = client.hasIdentity() ? client.blockedUsers() : [];
+    $('blockedCard').classList.toggle('hidden', !blocked.length);
+    $('blockedList').innerHTML = blocked.map(function (b) {
+      return '<div class="friend-row">' + avatarHtml(b.pseudo)
+        + '<div class="conv-main"><div class="conv-name">'
+        + esc(contactName(b.pseudo) || b.name || displayId(b.pseudo))
+        + '</div><div class="conv-last">' + esc(displayId(b.pseudo))
+        + '</div></div><div class="friend-actions">'
+        + '<button class="friend-btn secondary" data-unblock="'
+        + esc(b.pseudo) + '">Débloquer</button></div></div>';
+    }).join('');
+    Array.prototype.forEach.call(
+      $('blockedList').querySelectorAll('[data-unblock]'),
+      function (btn) {
+        btn.addEventListener('click', async function () {
+          busy(true);
+          try {
+            await client.unblockUser(btn.getAttribute('data-unblock'));
+            toast(displayId(btn.getAttribute('data-unblock'))
+              + ' débloqué.');
+            renderFriends();
+          } catch (e) { toast(e.message); }
+          busy(false);
+        });
+      });
+  }
+
   function renderFriends() {
     var pending = client.hasIdentity() ? client.pendingFriendCount() : 0;
-    var label = 'Amis' + (pending > 0 ? ' (' + pending + ')' : '');
+    var msgPending = client.hasIdentity()
+      ? client.pendingMessageRequestCount() : 0;
+    var totalPending = pending + msgPending;
+    var label = 'Amis' + (totalPending > 0 ? ' (' + totalPending + ')' : '');
     $('friendsTabBtn').textContent = label;
     $('friendsTabActive').textContent = label;
+    setCountCircle('menuFriendRequestsCount', pending);
+    setCountCircle('menuFriendsCount',
+      client.hasIdentity() ? client.friends().length : 0);
+    setCountCircle('menuMessageRequestsCount', msgPending);
     if (currentView !== 'friends') return;
+    renderMessageRequests();
     $('friendResults').innerHTML = !friendQuery
       ? '<p class="friend-empty">Tape un @pseudo, un nom ou un '
         + 'numéro de téléphone, puis Chercher.</p>'
@@ -918,6 +1303,9 @@
   function totalUnread() {
     var total = 0;
     client.loadConvs().forEach(function (c) { total += c.unread || 0; });
+    if (client.hasIdentity()) {
+      total += client.pendingMessageRequestCount();
+    }
     return total;
   }
   function updateBadge() {
@@ -925,7 +1313,7 @@
     if (total === lastBadgeTotal) return;
     lastBadgeTotal = total;
     document.title = total > 0
-      ? '(' + total + ') Pixel Messages' : 'Pixel Messages';
+      ? '(' + total + ') Pixel Messages Test' : 'Pixel Messages Test';
     try {
       if (navigator.setAppBadge) {
         var r = total > 0 ? navigator.setAppBadge(total)
@@ -1049,7 +1437,7 @@
       return;
     }
     if (perm === 'granted') {
-      var ok = await showLocalNotification('Pixel Messages',
+      var ok = await showLocalNotification('Pixel Messages Test',
         'Les notifications sont activées. Tu seras prévenu dès '
         + 'qu\'un message Wi-Fi arrive appli ouverte ou récemment '
         + 'en arrière-plan.', null);
@@ -1074,7 +1462,7 @@
     updateBadge();
     if (result === 'granted' || notifPermission() === 'granted') {
       toast('Notifications activées.');
-      showLocalNotification('Pixel Messages',
+      showLocalNotification('Pixel Messages Test',
         'Notifications activées : tu seras prévenu dès qu\'un '
         + 'message Wi-Fi arrive appli ouverte ou récemment en '
         + 'arrière-plan.', null);
@@ -1162,6 +1550,16 @@
       }
       notifyNewMessages(changed, before, isFirstReceive);
       warnUnreadable();
+      var msgReqPrompts = client.drainMessageRequestPrompts
+        ? client.drainMessageRequestPrompts() : [];
+      msgReqPrompts.forEach(function (pseudo) {
+        showLocalNotification('Demande de message',
+          titleFor(pseudo) + ' veut te parler. Voir dans Amis > '
+          + 'Demandes de message.', null);
+        toast('Demande de message de ' + titleFor(pseudo)
+          + ' : Amis > Demandes de message.', 6000);
+      });
+      if (msgReqPrompts.length) updateBadge();
       renderFriends();
       fetchFriendsThrottled();
       var keyPrompts = client.drainKeyChangedPrompts
@@ -1373,8 +1771,9 @@
     try {
       await client.register(identifier, code, $('createName').value,
         { showPhone: $('createShowPhone').checked });
-      await refreshTestSession();
-      toast('Compte test ' + displayId(identifier) + ' créé pour 1 heure. Bienvenue !');
+      testExpiresAt = client.localTestExpiresAt();
+      renderTestBanner();
+      toast('Profil test ' + displayId(identifier) + ' créé pour 1 heure. Écris à un vrai pseudo pour tester.');
       show('new');
       startPolling();
     } catch (e) { toast(e.message); }
@@ -1390,9 +1789,10 @@
     try {
       var canonical = await client.login(identifier, code)
         || client.myPseudo() || identifier;
-      await refreshTestSession();
-      toast('Connecté comme ' + displayId(canonical)
-        + '. Tes autres appareils restent connectés.');
+      testExpiresAt = client.localTestExpiresAt();
+      renderTestBanner();
+      toast('Connecté au profil test ' + displayId(canonical)
+        + ' jusqu\'à son expiration.');
       show('list');
       renderList();
       receive(true);
@@ -1537,7 +1937,6 @@
       renderMyProfile();
       $('myPseudoInfo').textContent = 'Ton compte : '
         + displayId(client.myPseudo());
-      await refreshTestSession();
       toast('Pseudo changé : @' + oldPseudo + ' → @' + pseudo
         + '. Préviens tes contacts de ton nouveau pseudo.', 9000);
     } catch (e) { toast(e.message); }
@@ -1610,6 +2009,10 @@
     if (identifier === client.myPseudo()
         || (client.myPhone && identifier === client.myPhone())) {
       return toast('C\'est ton propre compte. Rentre celui de l\'autre personne.');
+    }
+    if (client.isBlocked && client.isBlocked(identifier)) {
+      return toast('Tu as bloqué ' + displayId(identifier)
+        + '. Débloque cette personne dans Amis pour lui écrire.');
     }
     busy(true);
     try {
@@ -1767,11 +2170,12 @@ client.markSent(openPseudo, id);
       }
     });
   }
-  async function compressPhoto(file) {
+  async function compressPhoto(file, maxSideOpt, targetBytesOpt) {
     var img = await loadImageFile(file);
     var w0 = img.width, h0 = img.height;
     if (!w0 || !h0) throw new Error('image illisible');
-    var maxSide = 1024;
+    var maxSide = maxSideOpt || 1024;
+    var targetBytes = targetBytesOpt || 200 * 1024;
     var qualities = [0.82, 0.72, 0.6, 0.48, 0.36];
     var best = null;
     while (maxSide >= 320) {
@@ -1785,11 +2189,12 @@ client.markSent(openPseudo, id);
         var bytes = await canvasJpegBytes(canvas, qualities[q]);
         if (!bytes) continue;
         best = bytes;
-        if (bytes.length <= 200 * 1024) return bytes;
+        if (bytes.length <= targetBytes) return bytes;
       }
       maxSide = Math.round(maxSide * 0.75);
     }
-    if (best && best.length <= PM.MEDIA_MAX_BYTES) return best;
+    var hardMax = targetBytesOpt ? targetBytes : PM.MEDIA_MAX_BYTES;
+    if (best && best.length <= hardMax) return best;
     throw new Error('photo trop lourde même après compression');
   }
   async function doPhotoChosen(file) {
@@ -2083,6 +2488,51 @@ client.markSent(openPseudo, id);
     show('list');
     renderList();
   });
+  $('menuMessageRequestsBtn').addEventListener('click', function () {
+    messageRequestsOpen = !messageRequestsOpen;
+    renderFriends();
+    if (messageRequestsOpen) {
+      $('messageRequestsCard').scrollIntoView({ behavior: 'smooth' });
+    }
+  });
+  $('menuFriendRequestsBtn').addEventListener('click', function () {
+    $('friendRequestsCard').scrollIntoView({ behavior: 'smooth' });
+  });
+  $('menuFriendsBtn').addEventListener('click', function () {
+    $('friendListCard').scrollIntoView({ behavior: 'smooth' });
+  });
+  $('storyInput').addEventListener('change', function () {
+    var file = this.files && this.files[0];
+    this.value = '';
+    doStoryChosen(file);
+  });
+  $('storyClose').addEventListener('click', closeStoryViewer);
+  $('storyPrev').addEventListener('click', function () {
+    if (storyViewer && storyViewer.index > 0) {
+      storyViewer.index--;
+      showStoryItem();
+    }
+  });
+  $('storyNext').addEventListener('click', function () {
+    if (storyViewer
+        && storyViewer.index < storyViewer.group.items.length - 1) {
+      storyViewer.index++;
+      showStoryItem();
+    }
+  });
+  $('storyDelete').addEventListener('click', async function () {
+    if (!storyViewer || !storyViewer.group.mine) return;
+    if (!window.confirm('Supprimer cette story ?')) return;
+    var item = storyViewer.group.items[storyViewer.index];
+    busy(true);
+    try {
+      await client.deleteStory(item);
+      toast('Story supprimée.');
+      closeStoryViewer();
+      await refreshStories(true);
+    } catch (e) { toast(e.message); }
+    busy(false);
+  });
   $('friendSearchBtn').addEventListener('click', doFriendSearch);
   $('friendSearch').addEventListener('keydown', function (e) {
     if (e.key === 'Enter') { e.preventDefault(); doFriendSearch(); }
@@ -2176,7 +2626,7 @@ client.markSent(openPseudo, id);
       profile.avatar);
     $('contactName').textContent = contactName(pseudo)
       || displayId(pseudo);
-    $('contactPseudo').textContent = displayId(pseudo);
+    $('contactSheetPseudo').textContent = displayId(pseudo);
     var showOriginal = custom && profile.name
       && custom !== profile.name;
     $('contactOriginal').textContent = showOriginal
@@ -2333,15 +2783,11 @@ client.markSent(openPseudo, id);
   }
 
   // ---------- Démarrage ----------
+  renderTestBanner();
+  refreshTestSession();
   updateNotifUi();
   updateBadge();
-  renderTestBanner();
-  if (client.hasIdentity() && testExpiresAt
-      && Date.now() >= testExpiresAt) {
-    show('onboarding');
-    expireTestNow();
-  } else if (client.hasIdentity()) {
-    refreshTestSession();
+  if (client.hasIdentity()) {
     show('list');
     renderList();
     // Identité déjà présente : feat:3 dans dir/<moi> si besoin et
